@@ -5,11 +5,12 @@ import sqlite3
 from collections import defaultdict
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 import config
+import metadata
 import plex
 import sync
 from auth import verify_webhook_token
@@ -173,7 +174,7 @@ async def kodi_unwatch_webhook(request: Request):
 
 
 @router.post("/webhook/kodi/bulk", dependencies=[Depends(verify_webhook_token)])
-async def kodi_webhook_bulk(request: Request):
+async def kodi_webhook_bulk(request: Request, background_tasks: BackgroundTasks):
     try:
         payloads = await request.json()
     except Exception:
@@ -198,6 +199,8 @@ async def kodi_webhook_bulk(request: Request):
             conn.close()
 
     count = await run_in_threadpool(_bulk_process)
+    if count > 0:
+        background_tasks.add_task(metadata.download_missing_artwork_async)
     return {"status": "success", "processed": count}
 
 

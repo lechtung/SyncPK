@@ -499,6 +499,123 @@ async def bulk_download_tmdb_images():
     print("Bulk TMDB image download completed!")
 
 
+_missing_artwork_running = False
+_missing_artwork_rerun = False
+
+
+async def download_missing_artwork_async():
+    """Downloads missing posters/fanarts for rows inserted without artwork (e.g. Kodi bulk sync).
+    Coalesces overlapping chunk triggers cleanly via _missing_artwork_running/_missing_artwork_rerun."""
+    global _missing_artwork_running, _missing_artwork_rerun
+    if _missing_artwork_running:
+        _missing_artwork_rerun = True
+        return
+
+    _missing_artwork_running = True
+    attempted_ids = set()
+    try:
+        while True:
+            _missing_artwork_rerun = False
+            conn = get_db_connection()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, tmdb_id, show_tmdb_id, media_type, season, episode, title, show_title, poster_path, fanart_path "
+                    "FROM watch_history WHERE poster_path IS NULL OR fanart_path IS NULL"
+                )
+                rows = [r for r in cursor.fetchall() if r[0] not in attempted_ids]
+            finally:
+                conn.close()
+
+            if not rows:
+                if not _missing_artwork_rerun:
+                    break
+                continue
+
+            print(f"[Artwork] Downloading missing artwork for {len(rows)} items...")
+            for tmdb_host in ("api.themoviedb.org", "image.tmdb.org"):
+                try:
+                    socket.getaddrinfo(tmdb_host, 443)
+                except Exception:
+                    pass
+
+            async with httpx.AsyncClient() as client:
+                chunk_size = 50
+                for i in range(0, len(rows), chunk_size):
+                    chunk_rows = rows[i : i + chunk_size]
+                    for r in chunk_rows:
+                        attempted_ids.add(r[0])
+
+                    async def _fetch_one(row):
+                        h_id, m_tmdb_id, s_tmdb_id, m_type, s_season, s_ep, db_title, db_show_title, _, _ = row
+                        target_tmdb = m_tmdb_id if m_type == "movie" else s_tmdb_id
+                        updated_info = await download_artwork_async(
+                            client, m_type, target_tmdb, s_tmdb_id, s_season, s_ep, db_title, db_show_title
+                        )
+                        updated_info["id"] = h_id
+                        updated_info["m_type"] = m_type
+                        return updated_info
+
+                    results = await asyncio.gather(*[_fetch_one(row) for row in chunk_rows])
+
+                    batch_updates = []
+                    conn_upd = get_db_connection()
+                    try:
+                        c_upd = conn_upd.cursor()
+                        for res in results:
+                            if res["m_type"] == "movie":
+                                c_upd.execute(
+                                    """
+                                    UPDATE watch_history
+                                    SET title=COALESCE(?, title),
+                                        poster_path=COALESCE(?, poster_path),
+                                        fanart_path=COALESCE(?, fanart_path)
+                                    WHERE id=?
+                                    """,
+                                    (res["title"], res["poster_path"], res["fanart_path"], res["id"]),
+                                )
+                            else:
+                                c_upd.execute(
+                                    """
+                                    UPDATE watch_history
+                                    SET title=COALESCE(?, title),
+                                        show_title=COALESCE(?, show_title),
+                                        poster_path=COALESCE(?, poster_path),
+                                        fanart_path=COALESCE(?, fanart_path)
+                                    WHERE id=?
+                                    """,
+                                    (
+                                        res["title"],
+                                        res["show_title"],
+                                        res["poster_path"],
+                                        res["fanart_path"],
+                                        res["id"],
+                                    ),
+                                )
+                            res.pop("m_type", None)
+                            batch_updates.append(res)
+                        conn_upd.commit()
+                    finally:
+                        conn_upd.close()
+
+                    if batch_updates:
+                        try:
+                            await config.manager.broadcast(
+                                json.dumps({"type": "batch_update", "items": batch_updates})
+                            )
+                        except Exception:
+                            pass
+
+            if not _missing_artwork_rerun:
+                break
+    except Exception as e:
+        print(f"[Artwork] Error downloading missing artwork: {e}")
+        traceback.print_exc()
+    finally:
+        _missing_artwork_running = False
+        _missing_artwork_rerun = False
+
+
 # --- EXTERNAL RATINGS (OMDb + MDBList) ---
 
 

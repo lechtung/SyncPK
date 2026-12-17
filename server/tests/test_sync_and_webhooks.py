@@ -719,6 +719,11 @@ def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatc
         ),
     )
 
+    async def _noop_missing_art():
+        return None
+
+    monkeypatch.setattr(server_env["metadata"], "download_missing_artwork_async", _noop_missing_art)
+
     bulk_items = [
         {
             "event": "media.scrobble",
@@ -776,3 +781,87 @@ def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatc
 
     queued_dates = {c[1] for c in surgery_calls}
     assert queued_dates == {"2022-03-15T20:00:00Z", "2023-08-01T21:00:00Z", "2023-08-02T21:00:00Z"}
+
+
+def test_kodi_bulk_downloads_missing_artwork_and_resync_creates_no_duplicates(server_env, monkeypatch):
+    """POST /webhook/kodi/bulk fills missing artwork asynchronously, preserves existing artwork, and creates 0 duplicates on re-sync."""
+    db = server_env["db"]
+    md = server_env["metadata"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
+    client = server_env["client"]
+    token = server_env["token"]
+
+    conn = db.get_db_connection()
+    conn.execute(
+        """INSERT INTO watch_history (origin, media_type, title, tmdb_id, watched_at, created_at, poster_path, fanart_path)
+           VALUES ('plex', 'movie', 'Already Has Art', '50001', '2024-01-10T20:00:00Z', '2024-01-10T20:00:00Z', 'keep_p.jpg', 'keep_f.jpg')"""
+    )
+    conn.execute(
+        """INSERT INTO watch_history (origin, media_type, title, tmdb_id, watched_at, created_at, poster_path, fanart_path)
+           VALUES ('kodi', 'movie', 'Missing Art Movie', '50002', '2024-02-10T20:00:00Z', '2024-02-10T20:00:00Z', NULL, NULL)"""
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(px, "get_plex_items_map", lambda: ({}, {}))
+    monkeypatch.setattr(sy, "_enqueue_kodi_plex_surgery", lambda *a, **kw: None)
+
+    downloaded_ids = []
+
+    async def _fake_dl_async(http_client, media_type, tmdb_id, show_tmdb_id, season, episode, title, show_title):
+        downloaded_ids.append(str(tmdb_id))
+        return {
+            "title": title,
+            "show_title": show_title,
+            "poster_path": f"p_{tmdb_id}.jpg",
+            "fanart_path": f"f_{tmdb_id}.jpg",
+        }
+
+    monkeypatch.setattr(md, "download_artwork_async", _fake_dl_async)
+
+    bulk_payload = [
+        {
+            "event": "media.scrobble",
+            "Metadata": {
+                "type": "movie", "title": "Already Has Art", "year": 2020, "kodi_id": "101",
+                "unique_ids": {"tmdb": "50001"}, "watched_at": "2024-01-10T20:00:00Z",
+            },
+        },
+        {
+            "event": "media.scrobble",
+            "Metadata": {
+                "type": "movie", "title": "Missing Art Movie", "year": 2021, "kodi_id": "102",
+                "unique_ids": {"tmdb": "50002"}, "watched_at": "2024-02-10T20:00:00Z",
+            },
+        },
+        {
+            "event": "media.scrobble",
+            "Metadata": {
+                "type": "movie", "title": "Brand New Kodi Movie", "year": 2022, "kodi_id": "103",
+                "unique_ids": {"tmdb": "50003"}, "watched_at": "2024-03-10T20:00:00Z",
+            },
+        },
+    ]
+
+    # First bulk push: fills missing art for 50002 & 50003, skips 50001, creates 0 duplicates
+    r1 = client.post(f"/webhook/kodi/bulk?token={token}", json=bulk_payload)
+    assert r1.status_code == 200
+    assert r1.json()["processed"] == 3
+
+    rows = _db_rows(db)
+    assert len(rows) == 3
+    by_tmdb = {str(r["tmdb_id"]): r for r in rows}
+    assert by_tmdb["50001"]["poster_path"] == "keep_p.jpg"
+    assert by_tmdb["50002"]["poster_path"] == "p_50002.jpg"
+    assert by_tmdb["50002"]["fanart_path"] == "f_50002.jpg"
+    assert by_tmdb["50003"]["poster_path"] == "p_50003.jpg"
+    assert by_tmdb["50003"]["fanart_path"] == "f_50003.jpg"
+    assert set(downloaded_ids) == {"50002", "50003"}
+
+    # Second bulk push (simulating clearing last_sync_date in Kodi): 0 duplicates and 0 redundant downloads!
+    downloaded_ids.clear()
+    r2 = client.post(f"/webhook/kodi/bulk?token={token}", json=bulk_payload)
+    assert r2.status_code == 200
+    assert len(_db_rows(db)) == 3
+    assert downloaded_ids == []

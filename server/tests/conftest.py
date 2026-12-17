@@ -122,6 +122,8 @@ def server_env(monkeypatch):
     server_plex._plex_items_cache["data"] = None
     server_plex._plex_items_cache["ts"] = 0
     server_metadata.clear_detail_caches()
+    server_metadata._missing_artwork_running = False
+    server_metadata._missing_artwork_rerun = False
 
     if os.path.exists(server_config.CACHE_PATH):
         shutil.rmtree(server_config.CACHE_PATH, ignore_errors=True)
