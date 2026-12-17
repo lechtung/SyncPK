@@ -22,16 +22,25 @@ server/.env.bak
 *.env.bak
 *.pem
 server/plex_settings.json
+.session_secret
+server/.session_secret
 
 # Kodi or Python log files
 *.log
 
-# Local development environments (VSCode, PyCharm, etc)
-.vscode/
-.idea/
+# Local runtime data & test caches
+.pytest_cache/
+data/
+server/data/
+cache/
+/static/
 server/static/cache/
 server/.conf
 server/cache/
+
+# Local development environments (VSCode, PyCharm, etc)
+.vscode/
+.idea/
 AGENTS.md
 
 # Agent configurations

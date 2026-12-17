@@ -5,6 +5,7 @@
 # SyncPK: Two-Way Kodi & Plex Sync Server
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![CI](https://github.com/lechtung/SyncPK/actions/workflows/ci.yml/badge.svg)](https://github.com/lechtung/SyncPK/actions/workflows/ci.yml)
 
 SyncPK is a self-hosted, lightweight two-way synchronization tool designed to keep your **Kodi** and **Plex** watch history perfectly aligned. 
 
@@ -31,9 +32,11 @@ SyncPK was created to eliminate these compromises completely:
 
 ## ✨ Key Features
 
-- 🔄 **Real-Time Two-Way Sync:** Instant synchronization between Kodi and Plex with loop prevention.
-- 📅 **Batch Date Editing & Advanced Scopes:** Change watch dates per episode, season, or entire series with smart distribution (fixed, random, or between dates).
-- 🎨 **Modern Dark Web UI:** High-performance dashboard with watch metrics, year & month dropdown filtering, and local TMDB poster caching.
+- 🔄 **Real-Time Two-Way Sync & Multi-Kodi:** Instant synchronization between Plex and one or more Kodi devices with loop prevention and per-client deletion tracking.
+- 🎬 **Integrated Cinematic Detail View:** Click any movie or episode to explore full TMDB metadata (synopsis, cast, guest stars, seasons, episodes), direct TMDB & IMDb links, and optional multi-platform ratings (IMDb, Rotten Tomatoes, Metacritic via OMDb/MDBList).
+- 📅 **Batch Date Editing & Advanced Scopes:** Change watch dates per episode, season, or entire series with smart distribution (same date, fixed per day, random per day, or between dates).
+- 🛠️ **History Management:** Manual watch entry with rewatch support, **Fix Match** (re-assign TMDB ID per item or full series), and scoped **Refresh Metadata**.
+- 🎨 **Modern Dark Web UI:** Fast, zero-bundler ES Module dashboard with customizable theme/layout, watch metrics, year/month/search filtering, timeline navigator, and local TMDB artwork caching.
 - ⚙️ **Automated Webhooks & Background Polling:** Instant webhooks with automatic background fallback polling for Plex Pass and non-Plex Pass setups.
 - 🌐 **Multilingual Support:** Fully localized in 8 languages (English, Spanish, German, French, Italian, Portuguese, Chinese, Japanese).
 
@@ -46,8 +49,8 @@ SyncPK was created to eliminate these compromises completely:
 ## 🚀 How it works
 
 The project is divided into two main components:
-1. **Central Server (`main.py`)**: A lightweight, robust FastAPI server that acts as a broker and background worker. It receives webhooks from Kodi and Plex when you watch something, storing a unified watch history in a local SQLite database. It also features a built-in **Plex background syncer** that periodically asks Plex for its latest watch history, a **Full Library historical importer**, and an asynchronous **TMDB Image Cacher** that downloads highly optimized posters to your local drive for zero-latency dashboard rendering.
-2. **Kodi Addon**: A Kodi plugin that tracks your local playback and pushes it to the server via Webhooks, while also pulling the latest changes from the server on startup or periodically.
+1. **Central Server (`server/`)**: A modular FastAPI backend (`main.py`, `routes/`, `sync.py`, `plex.py`, `metadata.py`, `db.py`, `auth.py`, `matching.py`) paired with a lightweight vanilla ES Module frontend (`server/static/js/`, zero Node/npm build step). It receives webhooks from Kodi and Plex, stores unified watch history in SQLite (WAL mode with versioned migrations), runs background Plex sync, and caches optimized TMDB artwork locally for instant dashboard rendering.
+2. **Kodi Addon (`kodi_addon/`)**: A Kodi plugin that tracks local playback and pushes events to the server via webhooks (with an offline retry queue), while pulling remote changes and deletions incrementally per device.
 
 Everything is secured by **scrypt** and **Plex PIN OAuth** for a seamless and secure login experience.
 
@@ -61,10 +64,15 @@ Before installing, you will need two things:
 The setup uses a secure OAuth flow to connect with your Plex server. During the web setup, you will be prompted to log in to Plex via a secure PIN link. You simply visit that link, authorize SyncPK, and the setup will securely configure your server automatically.
 
 ### 2. TMDB API Key
-This is required to fetch movie/show posters and durations for your dashboard.
+This is required to fetch movie/show posters, metadata, and durations for your dashboard.
 1. Create a free account at [The Movie Database (TMDB)](https://www.themoviedb.org/).
 2. Go to your Account Settings -> API.
 3. Request an API Key (Developer). It's instant and free. You'll get a 32-character string.
+
+### 3. External Ratings *(Optional)*
+TMDB already provides complete metadata and its own score. If you also want **IMDb**, **Rotten Tomatoes**, and **Metacritic** ratings inside the media detail modal, you can optionally configure:
+- **[OMDb API Key](https://www.omdbapi.com/apikey.aspx)** *(recommended — free tier, 1,000 requests/day, instant email activation)*
+- **[MDBList API Key](https://mdblist.com/preferences/)** *(optional secondary/fallback provider)*
 
 ---
 
@@ -194,7 +202,7 @@ Running SyncPK natively as a Windows service is not officially supported. Howeve
 
 ## 🧙‍♂️ Web Setup Wizard & Initial Import
 
-Once installed, open `http://<YOUR_SERVER_IP>:8000` in your browser. SyncPK guides you through a seamless 9-step configuration wizard and imports your historical library activity automatically:
+Once installed, open `http://<YOUR_SERVER_IP>:8000` in your browser. SyncPK guides you through a seamless 10-step configuration wizard (including optional OMDb/MDBList ratings setup) and imports your historical library activity automatically:
 
 <p align="center">
   <img src="screenshots/setup_language.png" alt="Language Selection" width="32%">
@@ -226,7 +234,8 @@ During the first run, SyncPK scans your library, syncs cloud activity, and cache
 |:---:|:---:|
 | [![Proxmox Install](screenshots/proxmox_install.png)](screenshots/proxmox_install.png) | [![Proxmox Complete](screenshots/proxmox_finish.png)](screenshots/proxmox_finish.png) |
 
-### 🧙 Complete Setup Wizard (Steps 1–9)
+### 🧙 Complete Setup Wizard (Steps 1–10)
+*(Step 7 optionally configures OMDb / MDBList external ratings API keys.)*
 | Step 1: Language | Step 2: Plex URL | Step 3: Plex Auth |
 |:---:|:---:|:---:|
 | [![Step 1](screenshots/setup_language.png)](screenshots/setup_language.png) | [![Step 2](screenshots/setup_plex_ip.png)](screenshots/setup_plex_ip.png) | [![Step 3](screenshots/setup_plex_login.png)](screenshots/setup_plex_login.png) |
@@ -267,6 +276,23 @@ Once the server is running, you need to install the Kodi addon on your media pla
 3. In the **SyncPK Server** tab, configure:
    - **Webhook URL**: Copy the Kodi Webhook URL provided at the end of the Web Setup wizard or in the SyncPK Dashboard settings (it includes your secure API token).
 4. Restart Kodi. It will automatically perform a full sync!
+
+### 👥 Multi-Kodi & Multiple Plex Users
+- **Multiple Kodi devices (same Plex user):** Supported out of the box. Install the Kodi addon on every device using the same Kodi Webhook URL — each Kodi generates its own persistent `client_id` so watches and deletions stay synchronized across all devices independently.
+- **Multiple Plex users in the same household:** SyncPK is intentionally single-user by design for simplicity and complete data isolation. For households with 2+ Plex users, run one lightweight Docker container per user with separate ports and volumes:
+  ```yaml
+  services:
+    syncpk-user1:
+      image: ghcr.io/lechtung/syncpk:latest
+      restart: unless-stopped
+      ports: ["8000:8000"]
+      volumes: ["./data-user1:/app/data"]
+    syncpk-user2:
+      image: ghcr.io/lechtung/syncpk:latest
+      restart: unless-stopped
+      ports: ["8001:8000"]
+      volumes: ["./data-user2:/app/data"]
+  ```
 
 ---
 
@@ -396,6 +422,18 @@ SyncPK currently supports **8 languages**: English, Spanish, German, French, Ita
 > 
 > If you are a native speaker of any of these languages (or would like to contribute a new language!), **contributions are warmly welcome!**  
 > Feel free to review or add locale files in [`server/static/locales/`](server/static/locales/) and open a Pull Request.
+
+---
+
+## 🧪 Development & Testing
+
+Before opening a Pull Request, run the automated test suite and the i18n parity auditor locally (GitHub Actions also enforces these checks on every push and PR):
+
+```bash
+pip install -r server/requirements.txt -r server/requirements-dev.txt
+python -m pytest server/tests -v
+python tools/audit_i18n.py
+```
 
 ---
 

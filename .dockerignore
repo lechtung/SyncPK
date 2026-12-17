@@ -9,9 +9,11 @@
 **/.env.*
 !**/.env.example
 **/plex_settings.json
+**/.session_secret
 
 # Tests and diffs
 server/tests/
+.pytest_cache/
 *.diff
 
 # Database and Data persistence
