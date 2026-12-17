@@ -218,7 +218,60 @@
           <button class="btn-back" onclick="goBack()"><i class="fa-solid fa-arrow-left"></i></button>
         </div>
       </div>
-      <!-- STEP 7: PREFERENCES -->
+      <!-- STEP 7: RATINGS APIS -->
+      <div class="wizard-step" id="step-ratings">
+        <div class="step-icon"><i class="fa-solid fa-star-half-stroke"></i></div>
+        <div class="step-title" data-i18n="setup_ratings_title">External Ratings APIs</div>
+        <div class="step-subtitle" data-i18n="setup_ratings_sub">Fetch ratings from IMDb, Rotten Tomatoes and Metacritic. Both services are optional.</div>
+
+        <!-- OMDB -->
+        <div class="ratings-setup-section" style="margin-bottom: 24px; text-align: left;">
+          <div class="tmdb-hint" style="margin-bottom: 8px;">
+            <i class="fa-solid fa-circle-info"></i>
+            <span data-i18n="setup_omdb_hint">Get your free OMDb API key at <a href="https://www.omdbapi.com/apikey.aspx" target="_blank">omdbapi.com</a>.</span>
+          </div>
+          <label class="setup-label" data-i18n="setup_omdb_label">OMDB API KEY (OPTIONAL)</label>
+          <div class="input-with-btn">
+            <div class="input-wrap">
+              <i class="input-icon fa-solid fa-key"></i>
+              <input type="text" id="omdb-input" placeholder="e.g. 1a2b3c4d" autocomplete="off" />
+            </div>
+          </div>
+          <div class="test-button-container">
+            <button class="btn-test-action" onclick="testOmdbKey()" type="button" tabindex="-1">
+              <i class="fa-solid fa-plug"></i> <span data-i18n="setup_btn_test">Test</span>
+            </button>
+          </div>
+          <div id="omdb-test-msg" class="test-feedback"></div>
+        </div>
+
+        <!-- MDBLIST -->
+        <div class="ratings-setup-section" style="margin-bottom: 12px; text-align: left;">
+          <div class="tmdb-hint" style="margin-bottom: 8px;">
+            <i class="fa-solid fa-circle-info"></i>
+            <span data-i18n="setup_mdblist_hint">Get your free MDBList API key at <a href="https://mdblist.com/preferences/" target="_blank">mdblist.com</a>.</span>
+          </div>
+          <label class="setup-label" data-i18n="setup_mdblist_label">MDBLIST API KEY (OPTIONAL)</label>
+          <div class="input-with-btn">
+            <div class="input-wrap">
+              <i class="input-icon fa-solid fa-key"></i>
+              <input type="text" id="mdblist-input" placeholder="e.g. 9z8y7x6w..." autocomplete="off" />
+            </div>
+          </div>
+          <div class="test-button-container">
+            <button class="btn-test-action" onclick="testMdblistKey()" type="button" tabindex="-1">
+              <i class="fa-solid fa-plug"></i> <span data-i18n="setup_btn_test">Test</span>
+            </button>
+          </div>
+          <div id="mdblist-test-msg" class="test-feedback"></div>
+        </div>
+
+        <div class="step-nav" style="margin-top: 24px;">
+          <button class="btn-next" onclick="validateRatings()" data-i18n="setup_btn_continue">Continue</button>
+          <button class="btn-back" onclick="goBack()"><i class="fa-solid fa-arrow-left"></i></button>
+        </div>
+      </div>
+      <!-- STEP 8: PREFERENCES -->
       <div class="wizard-step" id="step-prefs">
         <div class="step-icon"><i class="fa-solid fa-sliders"></i></div>
         <div class="step-title" data-i18n="setup_prefs_title">Language Preferences</div>
@@ -385,9 +438,9 @@
     </div>
   </div>
   <script>
-    const TOTAL_STEPS = 9;
-    const STEP_IDS = ['step-lang', 'step-plex-url', 'step-plex-auth', 'step-plex-pass', 'step-password', 'step-tmdb', 'step-prefs', 'step-system', 'step-summary'];
-    const state = { lang: 'en', plexUrl: '', plexToken: '', plexClientId: '', hasPlexPass: false, password: '', tmdbKey: '', dashLang: 'auto', syncLang: 'en', posterPref: 'season', fanartPref: 'episode', autoUpdate: true, debug: false, _step: 1 };
+    const TOTAL_STEPS = 10;
+    const STEP_IDS = ['step-lang', 'step-plex-url', 'step-plex-auth', 'step-plex-pass', 'step-password', 'step-tmdb', 'step-ratings', 'step-prefs', 'step-system', 'step-summary'];
+    const state = { lang: 'en', plexUrl: '', plexToken: '', plexClientId: '', hasPlexPass: false, password: '', tmdbKey: '', omdbKey: '', mdblistKey: '', dashLang: 'auto', syncLang: 'en', posterPref: 'season', fanartPref: 'episode', autoUpdate: true, debug: false, _step: 1 };
     let i18n = {}, _pinPollTimer = null, _pinId = null, _authUrl = null, _clientId = null;
     const FB = {
       setup_lang_title: 'Choose your language', setup_lang_sub: 'Select the language for this wizard.',
@@ -406,6 +459,12 @@
       setup_pwd_label: 'MASTER PASSWORD', setup_pwd_confirm_label: 'CONFIRM PASSWORD', setup_pwd_err: 'Passwords do not match.',
       setup_tmdb_title: 'TMDB API Key', setup_tmdb_sub: 'Needed to fetch posters and metadata.',
       setup_tmdb_hint: 'Get your free API key at themoviedb.org.', setup_tmdb_label: 'TMDB API KEY', setup_tmdb_err: 'Please enter a valid TMDB API key.',
+      setup_ratings_title: 'External Ratings APIs', setup_ratings_sub: 'Fetch ratings from IMDb, Rotten Tomatoes and Metacritic. Both services are optional.',
+      setup_omdb_label: 'OMDB API KEY (OPTIONAL)', setup_omdb_hint: 'Get your free OMDb API key at omdbapi.com.',
+      setup_mdblist_label: 'MDBLIST API KEY (OPTIONAL)', setup_mdblist_hint: 'Get your free MDBList API key at mdblist.com.',
+      setup_test_omdb_success: 'Valid OMDb API Key!', setup_test_omdb_fail: 'Invalid OMDb API Key.',
+      setup_test_mdblist_success: 'Valid MDBList API Key!', setup_test_mdblist_fail: 'Invalid MDBList API Key.',
+      setup_summary_omdb: 'OMDb API Key', setup_summary_mdblist: 'MDBList API Key', setup_summary_not_configured: 'Not configured',
       setup_prefs_title: 'Language Preferences', setup_prefs_sub: 'Choose languages for dashboard and metadata scraping.',
       setup_prefs_dash_label: 'DASHBOARD LANGUAGE', setup_prefs_sync_label: 'SCRAPING LANGUAGE (TMDB / PLEX)',
       setup_sys_title: 'System Settings', setup_sys_sub: 'Configure update and debug behaviour.',
@@ -504,7 +563,7 @@
       }, prev ? 200 : 0);
       state._step = n; updateProgress(n); updateStepIndicator();
       if (n === 4) renderPlexPassBadge();
-      if (n === 9) renderSummary();
+      if (n === TOTAL_STEPS) renderSummary();
     }
 
     document.addEventListener('keydown', function (e) {
@@ -526,9 +585,10 @@
             }
             break;
           case 6: validateTmdb(); break;
-          case 7: goNext(); break;
+          case 7: validateRatings(); break;
           case 8: goNext(); break;
-          case 9: finishSetup(); break;
+          case 9: goNext(); break;
+          case 10: finishSetup(); break;
         }
       }
     });
@@ -719,6 +779,115 @@
         applyI18n();
       }
     }
+
+    // --- TEST OMDB KEY ---
+    async function testOmdbKey() {
+      const key = document.getElementById('omdb-input').value.trim();
+      const msgBox = document.getElementById('omdb-test-msg');
+      msgBox.style.display = 'block';
+      msgBox.className = 'test-feedback checking';
+      msgBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + t('setup_test_checking');
+
+      if (!key) {
+        msgBox.className = 'test-feedback error';
+        msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_omdb_fail');
+        return false;
+      }
+      try {
+        const res = await fetch('/api/setup/test-omdb', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ api_key: key })
+        });
+        const data = await res.json();
+        if (data.success) {
+          msgBox.className = 'test-feedback success';
+          msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_omdb_success');
+          return true;
+        } else {
+          msgBox.className = 'test-feedback error';
+          msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_omdb_fail') + ' (' + (data.status || data.error) + ')';
+          return false;
+        }
+      } catch (e) {
+        msgBox.className = 'test-feedback error';
+        msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error');
+        return false;
+      }
+    }
+
+    // --- TEST MDBLIST KEY ---
+    async function testMdblistKey() {
+      const key = document.getElementById('mdblist-input').value.trim();
+      const msgBox = document.getElementById('mdblist-test-msg');
+      msgBox.style.display = 'block';
+      msgBox.className = 'test-feedback checking';
+      msgBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + t('setup_test_checking');
+
+      if (!key) {
+        msgBox.className = 'test-feedback error';
+        msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_mdblist_fail');
+        return false;
+      }
+      try {
+        const res = await fetch('/api/setup/test-mdblist', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ api_key: key })
+        });
+        const data = await res.json();
+        if (data.success) {
+          msgBox.className = 'test-feedback success';
+          msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_mdblist_success');
+          return true;
+        } else {
+          msgBox.className = 'test-feedback error';
+          msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_mdblist_fail') + ' (' + (data.status || data.error) + ')';
+          return false;
+        }
+      } catch (e) {
+        msgBox.className = 'test-feedback error';
+        msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error');
+        return false;
+      }
+    }
+
+    async function validateRatings() {
+      const omdbKey = document.getElementById('omdb-input').value.trim();
+      const mdblistKey = document.getElementById('mdblist-input').value.trim();
+
+      // If both are empty, optional - advance directly
+      if (!omdbKey && !mdblistKey) {
+        state.omdbKey = '';
+        state.mdblistKey = '';
+        goNext();
+        return;
+      }
+
+      let allValid = true;
+      if (omdbKey) {
+        const ok = await testOmdbKey();
+        if (!ok) allValid = false;
+      } else {
+        const m = document.getElementById('omdb-test-msg');
+        if (m) m.style.display = 'none';
+      }
+
+      if (mdblistKey) {
+        const ok = await testMdblistKey();
+        if (!ok) allValid = false;
+      } else {
+        const m = document.getElementById('mdblist-test-msg');
+        if (m) m.style.display = 'none';
+      }
+
+      if (allValid) {
+        state.omdbKey = omdbKey;
+        state.mdblistKey = mdblistKey;
+        setTimeout(goNext, 1200);
+      }
+    }
+
     function togglePw(id, btn) {
       const inp = document.getElementById(id), ico = btn.querySelector('i');
       if (inp.type === 'password') { inp.type = 'text'; ico.className = 'fa-solid fa-eye-slash'; }
@@ -805,6 +974,8 @@
         { icon: 'fa-star', key: t('setup_summary_plex_pass'), val: state.hasPlexPass ? t('yes') : t('no') },
         { icon: 'fa-lock', key: t('setup_summary_password'), val: '&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;', cls: 'masked' },
         { icon: 'fa-film', key: t('setup_summary_tmdb'), val: state.tmdbKey.slice(0, 8) + '...' },
+        { icon: 'fa-star-half-stroke', key: t('setup_summary_omdb'), val: state.omdbKey ? (state.omdbKey.slice(0, 4) + '...') : t('setup_summary_not_configured') },
+        { icon: 'fa-star-half-stroke', key: t('setup_summary_mdblist'), val: state.mdblistKey ? (state.mdblistKey.slice(0, 4) + '...') : t('setup_summary_not_configured') },
         { icon: 'fa-earth-europe', key: t('setup_summary_dashboard_lang'), val: dLbl },
         { icon: 'fa-magnifying-glass', key: t('setup_summary_sync_lang'), val: t('lang_' + state.syncLang) },
         { icon: 'fa-arrows-rotate', key: t('setup_summary_autoupdate'), val: state.autoUpdate ? t('yes') : t('no') },
@@ -819,7 +990,28 @@
       document.getElementById('finish-title').textContent = 'Finishing setup...';
       document.getElementById('finish-msg').textContent = 'Writing configuration...';
       try {
-        const res = await fetch('/api/setup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plex_url: state.plexUrl, plex_token: state.plexToken, plex_client_id: state.plexClientId, has_plex_pass: state.hasPlexPass, password: state.password, tmdb_api_key: state.tmdbKey, dashboard_language: state.dashLang, sync_language: state.syncLang, poster_pref: state.posterPref, fanart_pref: state.fanartPref, poster_quality: state.posterQuality, fanart_quality: state.fanartQuality, auto_update: state.autoUpdate, debug: state.debug }) });
+        const res = await fetch('/api/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            plex_url: state.plexUrl,
+            plex_token: state.plexToken,
+            plex_client_id: state.plexClientId,
+            has_plex_pass: state.hasPlexPass,
+            password: state.password,
+            tmdb_api_key: state.tmdbKey,
+            omdb_api_key: state.omdbKey,
+            mdblist_api_key: state.mdblistKey,
+            dashboard_language: state.dashLang,
+            sync_language: state.syncLang,
+            poster_pref: state.posterPref,
+            fanart_pref: state.fanartPref,
+            poster_quality: state.posterQuality,
+            fanart_quality: state.fanartQuality,
+            auto_update: state.autoUpdate,
+            debug: state.debug
+          })
+        });
         const data = await res.json();
         if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
         document.getElementById('finish-status-icon').innerHTML = '<svg class="svg-anim" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52"><circle class="circle" cx="26" cy="26" r="25" stroke="#3fb950"/><path class="check" stroke="#3fb950" d="M14.1 27.2l7.1 7.2 16.7-16.8"/></svg>';

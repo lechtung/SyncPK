@@ -1,3 +1,4 @@
+import contextlib
 import xbmc
 import xbmcaddon
 import xbmcvfs
@@ -32,6 +33,7 @@ def get_client_id():
         log(f"Generated new persistent client UID: {cid}", xbmc.LOGINFO)
     return cid
 
+@contextlib.contextmanager
 def get_db_connection():
     """Initializes local SQLite database for webhook queue in the addon profile directory."""
     os.makedirs(PROFILE_PATH, exist_ok=True)
@@ -56,7 +58,11 @@ def get_db_connection():
             last_error TEXT
         )
     """)
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
 
 def _split_server_url(base_url):
     """Splits server base URL and authentication token (extracted from query parameter or settings)."""
@@ -86,7 +92,7 @@ def log(msg, level=xbmc.LOGINFO):
         try:
             log_file = os.path.join(xbmcvfs.translatePath('special://temp'), 'syncpk.log')
             if os.path.exists(log_file) and os.path.getsize(log_file) > 5 * 1024 * 1024:
-                os.rename(log_file, log_file + '.old')
+                os.replace(log_file, log_file + '.old')
             with open(log_file, 'a', encoding='utf-8') as f:
                 now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 f.write(f"[{now}] {msg_str}\n")
@@ -140,27 +146,19 @@ def process_queue():
                     req = urllib.request.Request(webhook_url, data=payload_str.encode('utf-8'))
                     req.add_header('Content-Type', 'application/json')
                     with urllib.request.urlopen(req, timeout=10) as response:
-                        if response.status in [200, 201]:
+                        if response.status in [200, 201, 204]:
                             conn.execute("DELETE FROM webhook_queue WHERE id = ?", (row_id,))
                 except urllib.error.HTTPError as he:
-                    if he.code in [400, 422]:
+                    if he.code in [400, 401, 403, 422]:
                         log(f"Permanent HTTP {he.code} error on webhook ID {row_id}. Discarding from queue: {he}", xbmc.LOGERROR)
                         conn.execute("DELETE FROM webhook_queue WHERE id = ?", (row_id,))
                     else:
                         attempts += 1
-                        if attempts >= 5:
-                            log(f"Webhook ID {row_id} exceeded retry limit ({attempts}). Discarding: {he}", xbmc.LOGERROR)
-                            conn.execute("DELETE FROM webhook_queue WHERE id = ?", (row_id,))
-                        else:
-                            conn.execute("UPDATE webhook_queue SET attempts = ?, last_error = ? WHERE id = ?", (attempts, str(he), row_id))
+                        conn.execute("UPDATE webhook_queue SET attempts = ?, last_error = ? WHERE id = ?", (attempts, str(he), row_id))
                         break
                 except Exception as e:
                     attempts += 1
-                    if attempts >= 5:
-                        log(f"Webhook ID {row_id} exceeded retry limit ({attempts}). Discarding: {e}", xbmc.LOGERROR)
-                        conn.execute("DELETE FROM webhook_queue WHERE id = ?", (row_id,))
-                    else:
-                        conn.execute("UPDATE webhook_queue SET attempts = ?, last_error = ? WHERE id = ?", (attempts, str(e), row_id))
+                    conn.execute("UPDATE webhook_queue SET attempts = ?, last_error = ? WHERE id = ?", (attempts, str(e), row_id))
                     break
     except Exception as e:
         log(f"Error processing webhook queue: {e}", xbmc.LOGERROR)
@@ -285,6 +283,7 @@ class PlayerMonitor(xbmc.Player):
                 'imdbnumber': item.get('imdbnumber', ''),
                 'unique_ids': unique_ids,
                 'show_title': item.get('showtitle', ''),
+                'show_year': show_details.get('year') if 'show_details' in locals() else None,
                 'season': str(item.get('season', '')),
                 'episode': str(item.get('episode', '')),
                 'show_id': str(tvshowid),
@@ -384,8 +383,13 @@ class PlayerMonitor(xbmc.Player):
             if media_info.get('year'):
                 payload["Metadata"]["year"] = media_info.get('year')
             
+            if self.total_time and self.total_time > 0:
+                payload["Metadata"]["duration"] = int(self.total_time)
+
             if media_type == 'episode':
                 payload["Metadata"]["grandparentTitle"] = media_info.get('show_title')
+                if media_info.get('show_year'):
+                    payload["Metadata"]["show_year"] = media_info.get('show_year')
                 payload["Metadata"]["parentIndex"] = media_info.get('season')
                 payload["Metadata"]["index"] = media_info.get('episode')
                 payload["Metadata"]["kodi_show_id"] = media_info.get('show_id')
@@ -533,6 +537,7 @@ class SyncPuller:
                             return self.movies_by_title_year[(t_norm, y_int + dy)]
                 except Exception:
                     pass
+                return None
             if t_norm in self.movies_by_title:
                 return self.movies_by_title[t_norm]
         return None
@@ -564,6 +569,7 @@ class SyncPuller:
                             return self.shows_by_title_year[(t_norm, y_int + dy)]
                 except Exception:
                     pass
+                return None
             if t_norm in self.shows_by_title:
                 return self.shows_by_title[t_norm]
         return None
@@ -641,6 +647,7 @@ class SyncPuller:
 
         bulk_url = _api_url(host_url, token, "/webhook/kodi/bulk")
         chunk_size = 100
+        all_ok = True
         for i in range(0, len(payloads), chunk_size):
             chunk = payloads[i:i + chunk_size]
             try:
@@ -650,7 +657,9 @@ class SyncPuller:
                     res = json.loads(response.read())
                     log(f"Full Push chunk {i//chunk_size + 1} dispatched. Processed: {res.get('processed')}", xbmc.LOGINFO)
             except Exception as e:
+                all_ok = False
                 log(f"Error in Full Push Bulk chunk {i//chunk_size + 1}: {e}", xbmc.LOGERROR)
+        return all_ok
 
     def run(self):
         """Runs the synchronization cycle, guarded by a non-blocking execution lock."""
@@ -814,7 +823,10 @@ class SyncPuller:
                 log(f"Error confirming synchronization ACKs: {e}", xbmc.LOGERROR)
                 
         if is_first_sync:
-            self._full_push_sync(host_url, token)
+            push_ok = self._full_push_sync(host_url, token)
+            if not push_ok:
+                log("Initial push had chunk errors. Retaining last_sync_date for retry on next boot.", xbmc.LOGWARNING)
+                return
                 
         if server_time:
             try:
@@ -830,10 +842,68 @@ class SyncPuller:
         else:
             log("Synchronization completed but server_time was not returned. Retaining previous timestamp.", xbmc.LOGWARNING)
 
+class SyncPKMonitor(xbmc.Monitor):
+    def onNotification(self, sender, method, data):
+        if method == "VideoLibrary.OnUpdate":
+            try:
+                data_dict = json.loads(data) if isinstance(data, str) else (data or {})
+                item = data_dict.get("item", {})
+                item_type = item.get("type")
+                item_id = item.get("id")
+                playcount = data_dict.get("playcount")
+                if playcount == 0 and item_id and item_type in ["movie", "episode"]:
+                    threading.Thread(target=self._handle_unwatch, args=(item_type, item_id), daemon=True).start()
+            except Exception as e:
+                log(f"Error handling OnUpdate notification: {e}", xbmc.LOGDEBUG)
+
+    def _handle_unwatch(self, item_type, item_id):
+        try:
+            base_url = ADDON.getSetting('server_url')
+            if not base_url or "/webhook/kodi" not in base_url:
+                return
+            host_url, token = _split_server_url(base_url)
+            unwatch_url = _api_url(host_url, token, "/webhook/kodi/unwatch")
+            meta = {}
+            if item_type == "movie":
+                res = json_rpc("VideoLibrary.GetMovieDetails", {"movieid": item_id, "properties": ["uniqueid", "imdbnumber", "title", "year"]})
+                details = res.get("result", {}).get("moviedetails", {})
+                meta = {
+                    "type": "movie",
+                    "title": details.get("title"),
+                    "year": details.get("year"),
+                    "imdbnumber": details.get("imdbnumber"),
+                    "unique_ids": details.get("uniqueid", {})
+                }
+            elif item_type == "episode":
+                res = json_rpc("VideoLibrary.GetEpisodeDetails", {"episodeid": item_id, "properties": ["uniqueid", "imdbnumber", "title", "season", "episode", "tvshowid"]})
+                details = res.get("result", {}).get("episodedetails", {})
+                tvshowid = details.get("tvshowid", -1)
+                show_details = {}
+                if tvshowid != -1:
+                    s_res = json_rpc("VideoLibrary.GetTVShowDetails", {"tvshowid": tvshowid, "properties": ["uniqueid", "imdbnumber", "title", "year"]})
+                    show_details = s_res.get("result", {}).get("tvshowdetails", {})
+                meta = {
+                    "type": "episode",
+                    "title": details.get("title"),
+                    "season": details.get("season"),
+                    "episode": details.get("episode"),
+                    "grandparentTitle": show_details.get("title"),
+                    "show_year": show_details.get("year"),
+                    "unique_ids": details.get("uniqueid", {}),
+                    "show_unique_ids": show_details.get("uniqueid", {})
+                }
+            payload = {"event": "media.unscrobble", "Metadata": meta}
+            req = urllib.request.Request(unwatch_url, data=json.dumps(payload).encode('utf-8'))
+            req.add_header('Content-Type', 'application/json')
+            with urllib.request.urlopen(req, timeout=10) as response:
+                log(f"Unscrobble webhook sent for {item_type} #{item_id}: {response.status}", xbmc.LOGINFO)
+        except Exception as e:
+            log(f"Error sending unwatch webhook: {e}", xbmc.LOGERROR)
+
 if __name__ == '__main__':
     log("SyncPK service started")
     player = PlayerMonitor()
-    monitor = xbmc.Monitor()
+    monitor = SyncPKMonitor()
     
     sync_on_startup = ADDON.getSetting('sync_on_startup') == 'true'
         

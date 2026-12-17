@@ -8,11 +8,11 @@
   </requires>
   <extension point="xbmc.service" library="service.py" />
   <extension point="xbmc.addon.metadata">
-    <summary lang="en_GB">Sincronizacion local bidireccional Kodi-Plex</summary>
-    <summary lang="en_US">Sincronizacion local bidireccional Kodi-Plex</summary>
+    <summary lang="en_GB">Two-way Kodi-Plex local synchronization</summary>
+    <summary lang="en_US">Two-way Kodi-Plex local synchronization</summary>
     <summary lang="es_ES">Sincronizacion local bidireccional Kodi-Plex</summary>
-    <description lang="en_GB">Envia webhooks al servidor SyncPK local al reproducir contenido.</description>
-    <description lang="en_US">Envia webhooks al servidor SyncPK local al reproducir contenido.</description>
+    <description lang="en_GB">Sends webhooks to your local SyncPK server when media is played or updated.</description>
+    <description lang="en_US">Sends webhooks to your local SyncPK server when media is played or updated.</description>
     <description lang="es_ES">Envia webhooks al servidor SyncPK local al reproducir contenido.</description>
     <disclaimer lang="en_GB">Not tested on Android</disclaimer>
     <disclaimer lang="es_ES">No se ha probado en Android</disclaimer>

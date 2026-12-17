@@ -108,6 +108,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
+BASE_DIR = os.getenv("BASE_DIR", os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.getenv("DATA_DIR", ".")
 ENV_PATH = os.path.join(DATA_DIR, ".env")
 DB_PATH = os.path.join(DATA_DIR, "sync.db")
@@ -126,6 +127,25 @@ logging.basicConfig(
     format='%(message)s'
 )
 
+def sanitize_log(msg: Any) -> str:
+    if not msg:
+        return ""
+    s = str(msg)
+    try:
+        p_tok = globals().get("PLEX_TOKEN")
+        if p_tok:
+            s = s.replace(p_tok, "***")
+        tmdb_k = globals().get("TMDB_API_KEY")
+        if tmdb_k:
+            s = s.replace(tmdb_k, "***")
+    except Exception:
+        pass
+    s = re.sub(r'X-Plex-Token=[a-zA-Z0-9_-]+', 'X-Plex-Token=***', s, flags=re.IGNORECASE)
+    s = re.sub(r'api_key=[a-zA-Z0-9_-]+', 'api_key=***', s, flags=re.IGNORECASE)
+    s = re.sub(r'(WEB_HASH[=:][\s]*)[^\s&"\']+', r'\1[REDACTED]', s, flags=re.IGNORECASE)
+    s = re.sub(r'(WEB_PASSWORD[=:][\s]*)[^\s&"\']+', r'\1[REDACTED]', s, flags=re.IGNORECASE)
+    return s
+
 class DualLogger(object):
     def __init__(self, is_stderr=False):
         self.terminal = sys.stderr if is_stderr else sys.__stdout__
@@ -134,10 +154,11 @@ class DualLogger(object):
         self.lock = threading.Lock()
         
     def write(self, message):
+        clean_msg = sanitize_log(message)
         with self.lock:
-            self.terminal.write(message)
+            self.terminal.write(clean_msg)
         self.terminal.flush()
-        self.buf += message
+        self.buf += clean_msg
         if '\n' in self.buf:
             lines = self.buf.split('\n')
             for line in lines[:-1]:
@@ -213,14 +234,18 @@ app = FastAPI()
 async def websocket_endpoint(websocket: WebSocket):
     if WEB_HASH:
         session = websocket.cookies.get("syncpk_session")
-        if not session or not hmac.compare_digest(session, WEB_HASH):
+        if not session or not is_valid_session(session):
             await websocket.close(code=1008)
             return
     await manager.connect(websocket)
     try:
         while True:
-            # We don't expect messages from client, just keep connection open
-            await websocket.receive_text()
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                try:
+                    await websocket.send_text("pong")
+                except Exception:
+                    pass
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
@@ -266,6 +291,8 @@ async def access_log_middleware(request, call_next):
 PLEX_URL = os.getenv("PLEX_URL", "")
 PLEX_TOKEN = os.getenv("PLEX_TOKEN", "")
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+OMDB_API_KEY = os.getenv("OMDB_API_KEY", "")  # OMDb ratings (IMDb, RT, Metacritic)
+MDBLIST_API_KEY = os.getenv("MDBLIST_API_KEY", "")  # MDBList ratings (IMDb, RT, Metacritic)
 SALT = os.getenv("SALT", "")          # Used for API token verification (SHA-256, high-entropy token)
 WEB_SALT = os.getenv("WEB_SALT", "")  # Dedicated salt for the web password (scrypt KDF)
 WEB_HASH = os.getenv("WEB_HASH", "")
@@ -280,7 +307,7 @@ plex_headers = {"Accept": "application/json", "X-Plex-Token": PLEX_TOKEN}
 def reload_settings():
     """Re-read all global security/config variables from the .env file.
     Call this any time the .env is written (setup wizard, save config, restore)."""
-    global PLEX_URL, PLEX_TOKEN, TMDB_API_KEY, SALT, WEB_SALT, WEB_HASH, \
+    global PLEX_URL, PLEX_TOKEN, TMDB_API_KEY, OMDB_API_KEY, MDBLIST_API_KEY, SALT, WEB_SALT, WEB_HASH, \
            API_HASH, HAS_PLEX_PASS, PLEX_CLIENT_ID, FANART_MASK_OPACITY, \
            DELETED_HISTORY_RETENTION_DAYS, plex_headers
     # Re-parse .env into os.environ first
@@ -295,6 +322,8 @@ def reload_settings():
     PLEX_URL           = os.getenv("PLEX_URL", "")
     PLEX_TOKEN         = os.getenv("PLEX_TOKEN", "")
     TMDB_API_KEY       = os.getenv("TMDB_API_KEY", "")
+    OMDB_API_KEY       = os.getenv("OMDB_API_KEY", "")
+    MDBLIST_API_KEY    = os.getenv("MDBLIST_API_KEY", "")
     SALT               = os.getenv("SALT", "")
     WEB_SALT           = os.getenv("WEB_SALT", "")
     WEB_HASH           = os.getenv("WEB_HASH", "")
@@ -317,6 +346,17 @@ def sanitize_log(msg: Any) -> str:
     s = re.sub(r'api_key=[a-zA-Z0-9_-]+', 'api_key=***', s, flags=re.IGNORECASE)
     return s
 
+# Ephemeral RAM session auth for Web Dashboard (no persistent hash in cookie)
+SESSION_SECRET = secrets.token_hex(16)
+
+def make_session_cookie() -> str:
+    return hmac.new(SESSION_SECRET.encode(), b"syncpk_dashboard_auth", hashlib.sha256).hexdigest()
+
+def is_valid_session(cookie_val: Optional[str]) -> bool:
+    if not cookie_val or not isinstance(cookie_val, str):
+        return False
+    return hmac.compare_digest(cookie_val, make_session_cookie())
+
 def verify_api_key(
     authorization: str = Header(None),
     syncpk_session: str = Cookie(None)
@@ -332,8 +372,7 @@ def verify_api_key(
         
     # 2. Try reading from Cookie (for web dashboard)
     elif syncpk_session:
-        # Cookie contains direct session hash (web_hash), compare it
-        if hmac.compare_digest(syncpk_session, WEB_HASH):
+        if is_valid_session(syncpk_session):
             return True
         raise HTTPException(status_code=401, detail="Invalid Session Cookie")
     
@@ -548,9 +587,11 @@ _artwork_semaphores = {}
 
 def get_artwork_semaphore() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
+    dead = [l for l in list(_artwork_semaphores.keys()) if l.is_closed()]
+    for d in dead:
+        _artwork_semaphores.pop(d, None)
     sem = _artwork_semaphores.get(loop)
     if sem is None:
-        # Up to 15 concurrent artwork download workers
         sem = asyncio.Semaphore(15)
         _artwork_semaphores[loop] = sem
     return sem
@@ -613,6 +654,10 @@ async def fetch_json(client, url, headers=None):
 
             if resp.status_code == 200:
                 return resp.json()
+
+            if resp.status_code in (401, 403):
+                print(f"❌ [TMDB] Authentication error (HTTP {resp.status_code}) for {url}. Aborting request.", flush=True)
+                return None
 
             if resp.status_code == 404:
                 print(f"[TMDB] Resource not found (HTTP 404): {url}", flush=True)
@@ -875,6 +920,9 @@ _my_plex_account_id = None
 
 def get_my_plex_account_id() -> str:
     global _my_plex_account_id
+    env_id = os.getenv("PLEX_ACCOUNT_ID", "").strip()
+    if env_id:
+        return env_id
     if _my_plex_account_id:
         return _my_plex_account_id
     try:
@@ -1074,10 +1122,12 @@ async def plex_webhook(request: Request):
     
     def _db_task():
         conn = get_db_connection()
-        cursor = conn.cursor()
-        if process_plex_payload(payload, cursor):
-            conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            if process_plex_payload(payload, cursor):
+                conn.commit()
+        finally:
+            conn.close()
     await run_in_threadpool(_db_task)
     
     return {"status": "success"}
@@ -1091,10 +1141,12 @@ async def kodi_webhook(request: Request):
         
     def _db_task():
         conn = get_db_connection()
-        cursor = conn.cursor()
-        if process_kodi_payload(payload, cursor):
-            conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            if process_kodi_payload(payload, cursor):
+                conn.commit()
+        finally:
+            conn.close()
     await run_in_threadpool(_db_task)
     
     return {"status": "success"}
@@ -1224,7 +1276,7 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
         existing_id = row[0]
         cursor.execute("""
             UPDATE watch_history SET
-                kodi_id=?, kodi_show_id=?, duration=?,
+                kodi_id=?, kodi_show_id=?, duration=COALESCE(NULLIF(?, 0), duration),
                 year=COALESCE(?, year), show_year=COALESCE(?, show_year)
             WHERE id=?
         """, (kodi_id, kodi_show_id, duration, year, show_year, existing_id))
@@ -1304,6 +1356,92 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
     return True
 
 
+@app.post("/webhook/kodi/unwatch", dependencies=[Depends(verify_webhook_token)])
+async def kodi_unwatch_webhook(request: Request):
+    """Handles Kodi unwatch (playcount == 0) events.
+    Unscrobbles in Plex, adds tombstone to deleted_history, and deletes from watch_history.
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return {"status": "error", "message": "Invalid JSON"}
+
+    meta = payload.get("Metadata", {})
+    media_type = meta.get("type")
+    title = meta.get("title")
+    kodi_id = meta.get("kodi_id")
+    unique_ids = meta.get("unique_ids", {})
+    tmdb_id = unique_ids.get("tmdb")
+    
+    show_title = meta.get("grandparentTitle")
+    season = meta.get("parentIndex")
+    episode = meta.get("index")
+
+    def _unwatch_task():
+        conn = get_db_connection()
+        conn.row_factory = sqlite3.Row
+        try:
+            cursor = conn.cursor()
+            row = None
+            if kodi_id:
+                cursor.execute("SELECT * FROM watch_history WHERE kodi_id = ?", (kodi_id,))
+                row = cursor.fetchone()
+            if not row and media_type == "episode":
+                if show_title and season is not None and episode is not None:
+                    cursor.execute("SELECT * FROM watch_history WHERE media_type='episode' AND show_title=? AND season=? AND episode=?", (show_title, season, episode))
+                    row = cursor.fetchone()
+            if not row and tmdb_id:
+                cursor.execute("SELECT * FROM watch_history WHERE tmdb_id = ?", (tmdb_id,))
+                row = cursor.fetchone()
+            if not row and title:
+                cursor.execute("SELECT * FROM watch_history WHERE title = ?", (title,))
+                row = cursor.fetchone()
+
+            if not row:
+                return {"status": "ignored", "reason": "item_not_found"}
+
+            item = dict(row)
+            # 1. Unscrobble in Plex
+            try:
+                unscrobble_plex(item)
+            except Exception as e:
+                print(f"[unwatch] Error unscrobbling Plex: {e}")
+
+            # 2. Add tombstone to deleted_history
+            now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cursor.execute("""
+                INSERT OR REPLACE INTO deleted_history (id, media_type, title, show_title, season, episode, tmdb_id, show_tmdb_id, deleted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (item.get("id"), item.get("media_type"), item.get("title"), item.get("show_title"), item.get("season"), item.get("episode"), item.get("tmdb_id"), item.get("show_tmdb_id"), now_utc))
+
+            # 3. Delete from watch_history
+            cursor.execute("DELETE FROM watch_history WHERE id = ?", (item["id"],))
+
+            # 4. Clean unused artwork
+            p_path = item.get("poster_path")
+            f_path = item.get("fanart_path")
+            if p_path:
+                cursor.execute("SELECT COUNT(*) FROM watch_history WHERE poster_path = ?", (p_path,))
+                if cursor.fetchone()[0] == 0:
+                    try:
+                        os.remove(os.path.join(CACHE_PATH, "posters", p_path))
+                    except Exception: pass
+            if f_path:
+                cursor.execute("SELECT COUNT(*) FROM watch_history WHERE fanart_path = ?", (f_path,))
+                if cursor.fetchone()[0] == 0:
+                    try:
+                        os.remove(os.path.join(CACHE_PATH, "fanarts", f_path))
+                    except Exception: pass
+
+            conn.commit()
+            print(f"🗑️ Kodi UNWATCH processed: '{title or show_title}' removed from sync and Plex.")
+            return {"status": "success", "unwatched": True}
+        finally:
+            conn.close()
+
+    result = await run_in_threadpool(_unwatch_task)
+    return result
+
 @app.post("/webhook/kodi/bulk", dependencies=[Depends(verify_webhook_token)])
 async def kodi_webhook_bulk(request: Request):
     try:
@@ -1316,17 +1454,18 @@ async def kodi_webhook_bulk(request: Request):
         
     def _bulk_process():
         conn = get_db_connection()
-        cursor = conn.cursor()
-        count = 0
-        for i, p in enumerate(payloads, 1):
-            if process_kodi_payload(p, cursor, is_bulk=True):
-                count += 1
-            if i % 100 == 0:
-                conn.commit()
-                
-        conn.commit()
-        conn.close()
-        return count
+        try:
+            cursor = conn.cursor()
+            count = 0
+            for i, p in enumerate(payloads, 1):
+                if process_kodi_payload(p, cursor, is_bulk=True):
+                    count += 1
+                if i % 100 == 0:
+                    conn.commit()
+            conn.commit()
+            return count
+        finally:
+            conn.close()
 
     count = await run_in_threadpool(_bulk_process)
     return {"status": "success", "processed": count}
@@ -1501,7 +1640,14 @@ def _check_login_rate_limit(client_ip: str):
 
 @app.post("/api/login")
 def login(req: LoginRequest, request: Request):
-    client_ip = request.client.host if request.client else "unknown"
+    f_ip = request.headers.get("x-forwarded-for")
+    if f_ip:
+        client_ip = f_ip.split(",")[0].strip()
+    elif request.headers.get("x-real-ip"):
+        client_ip = request.headers.get("x-real-ip").strip()
+    else:
+        client_ip = request.client.host if request.client else "unknown"
+
     _check_login_rate_limit(client_ip)
 
     if not WEB_HASH:
@@ -1521,7 +1667,7 @@ def login(req: LoginRequest, request: Request):
     if hmac.compare_digest(pwd_hash, WEB_HASH):
         _login_failures.pop(client_ip, None)
         res = JSONResponse(content={"success": True})
-        res.set_cookie(key="syncpk_session", value=WEB_HASH, httponly=True, samesite="lax", max_age=86400 * 30)
+        res.set_cookie(key="syncpk_session", value=make_session_cookie(), httponly=True, samesite="lax", max_age=86400 * 30)
         return res
 
     _login_failures.setdefault(client_ip, []).append(time.time())
@@ -1529,7 +1675,8 @@ def login(req: LoginRequest, request: Request):
 
 @app.get("/api/history")
 def get_history(limit: int = 20, offset: int = 0, type: str = "all", year: str = "all", month: str = "all", search: str = "", authorization: str = Depends(verify_api_key)):
-    limit = min(limit, 100)
+    limit = max(1, min(limit, 100))
+    offset = max(0, offset)
     conn = get_db_connection()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -1994,8 +2141,11 @@ def unscrobble_plex(item):
         if rating_key:
             try:
                 url = f"{PLEX_URL}/:/unscrobble?identifier=com.plexapp.plugins.library&key={rating_key}"
-                requests.get(url, headers=plex_headers, timeout=10)
-                if is_debug: print(f"[DEBUG] [unscrobble] Local unscrobble SUCCESS for '{title}' (key={rating_key})", flush=True)
+                r_un = requests.get(url, headers=plex_headers, timeout=10)
+                if r_un.status_code == 200:
+                    if is_debug: print(f"[DEBUG] [unscrobble] Local unscrobble SUCCESS for '{title}' (key={rating_key})", flush=True)
+                else:
+                    if is_debug: print(f"[DEBUG] [unscrobble] Local unscrobble returned status {r_un.status_code} for '{title}'", flush=True)
             except Exception as e:
                 if is_debug: print(f"[DEBUG] [unscrobble] Local unscrobble FAILED for '{title}': {e}", flush=True)
         else:
@@ -2368,6 +2518,7 @@ def _update_in_background(item_id: int, req: UpdateHistoryRequest, main_loop=Non
                 errors.append(error_msg)
                 print(f"Skipping DB update for {item.get('title')} because Plex surgery failed.")
                 
+        p_guid = item.get("plex_guid") or item.get("guid")
         if should_update_db:
             success_count += 1
             conn_update = get_db_connection()
@@ -3352,7 +3503,12 @@ def push_cloud_orphans_to_db(main_loop=None):
                         time.sleep(3)
                         continue
                         
-                    data_sec = resp_sec.json().get("data", {}).get("activityFeed", {})
+                    body = resp_sec.json()
+                    if not body or "errors" in body:
+                        break
+                    data_sec = (body.get("data") or {}).get("activityFeed")
+                    if not data_sec:
+                        break
                     nodes_sec = data_sec.get("nodes", [])
                     
                     for n_sec in nodes_sec:
@@ -3719,6 +3875,522 @@ def search_tmdb(q: str, lang: str = None, authorization: str = Depends(verify_ap
         print(f"Error searching TMDB: {sanitize_log(str(e))}")
     return {"results": []}
 
+def fetch_external_ratings(imdb_id: Optional[str] = None, tmdb_id: Optional[Any] = None, media_type: str = "movie") -> dict:
+    """
+    Fetch external ratings from OMDb and/or MDBList for movies or TV shows.
+    Returns only: 'imdb' ({score, votes}), 'rotten_tomatoes' ('XX%'), 'metacritic' ('XX%').
+    Uses dual-service fallback: if both are configured and one is missing a rating,
+    the other fills it in.
+    """
+    ratings = {}
+    if not OMDB_API_KEY and not MDBLIST_API_KEY:
+        return ratings
+
+    # 1. Fetch from OMDb
+    if OMDB_API_KEY and imdb_id:
+        try:
+            omdb_url = f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={imdb_id}"
+            omdb_res = requests.get(omdb_url, timeout=4)
+            if omdb_res.status_code == 200:
+                omdb_data = omdb_res.json()
+                if omdb_data.get("Response") == "True":
+                    if omdb_data.get("imdbRating") and omdb_data["imdbRating"] != "N/A":
+                        ratings["imdb"] = {
+                            "score": omdb_data["imdbRating"],
+                            "votes": omdb_data.get("imdbVotes") if omdb_data.get("imdbVotes") != "N/A" else None
+                        }
+                    for r in omdb_data.get("Ratings", []):
+                        src = r.get("Source", "").lower()
+                        val = r.get("Value", "")
+                        if "rotten tomatoes" in src and val:
+                            ratings["rotten_tomatoes"] = val if "%" in val else f"{val}%"
+                        elif "metacritic" in src and val:
+                            score_meta = val.replace("/100", "").strip()
+                            ratings["metacritic"] = f"{score_meta}%" if not score_meta.endswith("%") else score_meta
+                    if "metacritic" not in ratings and omdb_data.get("Metascore") and omdb_data["Metascore"] != "N/A":
+                        ratings["metacritic"] = f"{omdb_data['Metascore']}%"
+        except Exception as e:
+            print(f"[OMDb] Warning fetching ratings: {e}", flush=True)
+
+    # 2. Fetch from MDBList if missing any of the three ratings
+    needs_imdb = "imdb" not in ratings
+    needs_rt = "rotten_tomatoes" not in ratings
+    needs_meta = "metacritic" not in ratings
+
+    if MDBLIST_API_KEY and (needs_imdb or needs_rt or needs_meta):
+        try:
+            mdblist_url = None
+            if imdb_id:
+                mdblist_url = f"https://mdblist.com/api/?apikey={MDBLIST_API_KEY}&i={imdb_id}"
+            elif tmdb_id:
+                m_type = "movie" if media_type == "movie" else "show"
+                mdblist_url = f"https://mdblist.com/api/?apikey={MDBLIST_API_KEY}&tm={m_type}/{tmdb_id}"
+
+            if mdblist_url:
+                res = requests.get(mdblist_url, timeout=4)
+                if res.status_code == 200:
+                    m_data = res.json()
+                    if isinstance(m_data, dict) and str(m_data.get("response", "")).lower() != "false":
+                        for item in m_data.get("ratings", []):
+                            src = str(item.get("source", "")).lower()
+                            if needs_imdb and src == "imdb":
+                                val = item.get("value")
+                                if val:
+                                    votes = item.get("votes")
+                                    votes_str = f"{votes:,}" if isinstance(votes, int) else (str(votes) if votes else None)
+                                    ratings["imdb"] = {"score": str(val), "votes": votes_str}
+                            elif needs_rt and src in ("tomatoes", "rotten_tomatoes"):
+                                val = item.get("value") or item.get("score")
+                                if val:
+                                    ratings["rotten_tomatoes"] = f"{val}%"
+                            elif needs_meta and src == "metacritic":
+                                val = item.get("value") or item.get("score")
+                                if val:
+                                    ratings["metacritic"] = f"{val}%"
+        except Exception as e:
+            print(f"[MDBList] Warning fetching ratings: {e}", flush=True)
+
+    return ratings
+
+def fetch_episode_external_ratings(ep_imdb_id: Optional[str] = None, show_imdb_id: Optional[str] = None, show_tmdb_id: Optional[Any] = None, season: Optional[int] = None, episode: Optional[int] = None) -> dict:
+    """
+    Fetch external ratings from OMDb and/or MDBList for TV episodes.
+    Returns only: 'imdb' ({score, votes}), 'rotten_tomatoes' ('XX%'), 'metacritic' ('XX%').
+    """
+    ratings = {}
+    if not OMDB_API_KEY and not MDBLIST_API_KEY:
+        return ratings
+
+    # 1. Fetch from OMDb
+    if OMDB_API_KEY:
+        try:
+            omdb_data = None
+            if ep_imdb_id:
+                res = requests.get(f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={ep_imdb_id}", timeout=4)
+                if res.status_code == 200:
+                    d = res.json()
+                    if d.get("Response") == "True" and d.get("imdbRating") and d.get("imdbRating") != "N/A":
+                        omdb_data = d
+
+            if not omdb_data and show_imdb_id and season is not None and episode is not None:
+                res = requests.get(f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={show_imdb_id}&Season={season}&Episode={episode}", timeout=4)
+                if res.status_code == 200:
+                    d = res.json()
+                    if d.get("Response") == "True" and d.get("imdbRating") and d.get("imdbRating") != "N/A":
+                        omdb_data = d
+
+            if not omdb_data and show_imdb_id:
+                res = requests.get(f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={show_imdb_id}", timeout=4)
+                if res.status_code == 200:
+                    d = res.json()
+                    if d.get("Response") == "True":
+                        omdb_data = d
+
+            if omdb_data:
+                if omdb_data.get("imdbRating") and omdb_data["imdbRating"] != "N/A":
+                    ratings["imdb"] = {
+                        "score": omdb_data["imdbRating"],
+                        "votes": omdb_data.get("imdbVotes") if omdb_data.get("imdbVotes") != "N/A" else None
+                    }
+                for r in omdb_data.get("Ratings", []):
+                    src = r.get("Source", "").lower()
+                    val = r.get("Value", "")
+                    if "rotten tomatoes" in src and val:
+                        ratings["rotten_tomatoes"] = val if "%" in val else f"{val}%"
+                    elif "metacritic" in src and val:
+                        score_meta = val.replace("/100", "").strip()
+                        ratings["metacritic"] = f"{score_meta}%" if not score_meta.endswith("%") else score_meta
+                if "metacritic" not in ratings and omdb_data.get("Metascore") and omdb_data["Metascore"] != "N/A":
+                    ratings["metacritic"] = f"{omdb_data['Metascore']}%"
+        except Exception as e:
+            print(f"[OMDb] Warning fetching episode ratings: {e}", flush=True)
+
+    # 2. Fetch from MDBList if missing any rating
+    needs_imdb = "imdb" not in ratings
+    needs_rt = "rotten_tomatoes" not in ratings
+    needs_meta = "metacritic" not in ratings
+
+    if MDBLIST_API_KEY and (needs_imdb or needs_rt or needs_meta):
+        try:
+            mdblist_url = None
+            if ep_imdb_id:
+                mdblist_url = f"https://mdblist.com/api/?apikey={MDBLIST_API_KEY}&i={ep_imdb_id}"
+            elif show_imdb_id:
+                mdblist_url = f"https://mdblist.com/api/?apikey={MDBLIST_API_KEY}&i={show_imdb_id}"
+            elif show_tmdb_id:
+                mdblist_url = f"https://mdblist.com/api/?apikey={MDBLIST_API_KEY}&tm=show/{show_tmdb_id}"
+
+            if mdblist_url:
+                res = requests.get(mdblist_url, timeout=4)
+                if res.status_code == 200:
+                    m_data = res.json()
+                    if isinstance(m_data, dict) and str(m_data.get("response", "")).lower() != "false":
+                        for item in m_data.get("ratings", []):
+                            src = str(item.get("source", "")).lower()
+                            if needs_imdb and src == "imdb":
+                                val = item.get("value")
+                                if val:
+                                    votes = item.get("votes")
+                                    votes_str = f"{votes:,}" if isinstance(votes, int) else (str(votes) if votes else None)
+                                    ratings["imdb"] = {"score": str(val), "votes": votes_str}
+                            elif needs_rt and src in ("tomatoes", "rotten_tomatoes"):
+                                val = item.get("value") or item.get("score")
+                                if val:
+                                    ratings["rotten_tomatoes"] = f"{val}%"
+                            elif needs_meta and src == "metacritic":
+                                val = item.get("value") or item.get("score")
+                                if val:
+                                    ratings["metacritic"] = f"{val}%"
+        except Exception as e:
+            print(f"[MDBList] Warning fetching episode ratings: {e}", flush=True)
+
+    return ratings
+
+@app.get("/api/media/details_live")
+def get_media_details_live(media_type: str, tmdb_id: int, authorization: str = Depends(verify_api_key)):
+    sync_lang = os.getenv("SYNC_LANGUAGE", "es")
+    target_type = "movie" if media_type == "movie" else "tv"
+    
+    append_fields = "credits,external_ids,content_ratings" if target_type == "tv" else "credits,external_ids,release_dates"
+    tmdb_url = f"https://api.themoviedb.org/3/{target_type}/{tmdb_id}?language={sync_lang}&append_to_response={append_fields}"
+    
+    try:
+        res = tmdb_get(tmdb_url, timeout=8)
+        if res.status_code != 200:
+            return JSONResponse(status_code=res.status_code, content={"status": "error", "message": "TMDB error"})
+        data = res.json()
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    # Extract age rating / certification
+    age_rating = None
+    if target_type == "tv":
+        cr_results = data.get("content_ratings", {}).get("results", [])
+        for cr in cr_results:
+            if cr.get("iso_3166_1") == "ES" and cr.get("rating"):
+                age_rating = cr["rating"]
+                break
+        if not age_rating:
+            for cr in cr_results:
+                if cr.get("iso_3166_1") == "US" and cr.get("rating"):
+                    age_rating = cr["rating"]
+                    break
+        if not age_rating and cr_results:
+            age_rating = cr_results[0].get("rating")
+    else:
+        rd_results = data.get("release_dates", {}).get("results", [])
+        for rd in rd_results:
+            if rd.get("iso_3166_1") == "ES":
+                for item in rd.get("release_dates", []):
+                    if item.get("certification"):
+                        age_rating = item["certification"]
+                        break
+                if age_rating:
+                    break
+        if not age_rating:
+            for rd in rd_results:
+                if rd.get("iso_3166_1") == "US":
+                    for item in rd.get("release_dates", []):
+                        if item.get("certification"):
+                            age_rating = item["certification"]
+                            break
+                    if age_rating:
+                        break
+
+    # Extract cast (top 10)
+    cast_list = []
+    for c in data.get("credits", {}).get("cast", [])[:10]:
+        cast_list.append({
+            "name": c.get("name"),
+            "character": c.get("character"),
+            "profile_path": f"https://image.tmdb.org/t/p/w185{c['profile_path']}" if c.get("profile_path") else None
+        })
+
+    # Extract creators / directors
+    creators = []
+    if target_type == "tv":
+        for cr in data.get("created_by", []):
+            if cr.get("name"):
+                creators.append(cr["name"])
+    else:
+        for crew in data.get("credits", {}).get("crew", []):
+            if crew.get("job") == "Director" and crew.get("name"):
+                creators.append(crew["name"])
+
+    # Extract genres
+    genres = [g.get("name") for g in data.get("genres", []) if g.get("name")]
+
+    # Extract external ID (IMDb)
+    imdb_id = data.get("external_ids", {}).get("imdb_id") or data.get("imdb_id")
+
+    # Query external ratings (OMDb and/or MDBList)
+    omdb_ratings = fetch_external_ratings(imdb_id=imdb_id, tmdb_id=tmdb_id, media_type=target_type)
+
+    return {
+        "media_type": target_type,
+        "tmdb_id": tmdb_id,
+        "imdb_id": imdb_id,
+        "title": data.get("name" if target_type == "tv" else "title"),
+        "original_title": data.get("original_name" if target_type == "tv" else "original_title"),
+        "tagline": data.get("tagline"),
+        "overview": data.get("overview") or data.get("tagline") or "",
+        "poster_path": f"https://image.tmdb.org/t/p/w500{data['poster_path']}" if data.get("poster_path") else None,
+        "backdrop_path": f"https://image.tmdb.org/t/p/w1280{data['backdrop_path']}" if data.get("backdrop_path") else None,
+        "release_year": (data.get("first_air_date") or data.get("release_date") or "")[:4],
+        "status": data.get("status"),
+        "genres": genres,
+        "age_rating": age_rating,
+        "tmdb_vote_average": round(data.get("vote_average", 0), 1),
+        "tmdb_vote_count": data.get("vote_count", 0),
+        "ratings": omdb_ratings,
+        "creators": creators,
+        "cast": cast_list,
+        "number_of_seasons": data.get("number_of_seasons"),
+        "number_of_episodes": data.get("number_of_episodes"),
+        "runtime": data.get("runtime") or (data.get("episode_run_time", [None])[0] if data.get("episode_run_time") else None)
+    }
+
+@app.get("/api/history/watch_date")
+def get_watch_date(media_type: str, tmdb_id: int = None, show_tmdb_id: int = None, season: int = None, episode: int = None, authorization: str = Depends(verify_api_key)):
+    """Return the real watched_at date for a specific episode or movie from local DB."""
+    try:
+        conn = get_db_connection()
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        if media_type == "episode" and show_tmdb_id and season is not None and episode is not None:
+            cur.execute(
+                "SELECT watched_at, origin FROM watch_history WHERE media_type='episode' AND show_tmdb_id=? AND season=? AND episode=? ORDER BY watched_at DESC LIMIT 1",
+                (show_tmdb_id, season, episode)
+            )
+        elif media_type == "movie" and tmdb_id:
+            cur.execute(
+                "SELECT watched_at, origin FROM watch_history WHERE media_type='movie' AND tmdb_id=? ORDER BY watched_at DESC LIMIT 1",
+                (tmdb_id,)
+            )
+        else:
+            conn.close()
+            return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid parameters"})
+        row = cur.fetchone()
+        conn.close()
+        if row:
+            return {"watched_at": row["watched_at"], "origin": row["origin"]}
+        return {"watched_at": None, "origin": None}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+@app.get("/api/media/episode_details")
+def get_episode_details(show_tmdb_id: int, season: int, episode: int, authorization: str = Depends(verify_api_key)):
+    """Get episode-specific details from TMDB (overview, still, guest stars, crew, ratings)."""
+    sync_lang = os.getenv("SYNC_LANGUAGE", "es")
+    ep_url = f"https://api.themoviedb.org/3/tv/{show_tmdb_id}/season/{season}/episode/{episode}?language={sync_lang}&append_to_response=credits,external_ids"
+    try:
+        res = tmdb_get(ep_url, timeout=8)
+        if res.status_code != 200:
+            return JSONResponse(status_code=res.status_code, content={"status": "error", "message": "TMDB episode error"})
+        ep = res.json()
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    # Also get the show for backdrop + poster fallback + show imdb_id + content_ratings
+    show_url = f"https://api.themoviedb.org/3/tv/{show_tmdb_id}?language={sync_lang}&append_to_response=external_ids,content_ratings"
+    show_data = {}
+    try:
+        sr = tmdb_get(show_url, timeout=6)
+        if sr.status_code == 200:
+            show_data = sr.json()
+    except Exception:
+        pass
+
+    # Extract age rating from show's content_ratings
+    age_rating = None
+    cr_results = show_data.get("content_ratings", {}).get("results", [])
+    for cr in cr_results:
+        if cr.get("iso_3166_1") == "ES" and cr.get("rating"):
+            age_rating = cr["rating"]
+            break
+    if not age_rating:
+        for cr in cr_results:
+            if cr.get("iso_3166_1") == "US" and cr.get("rating"):
+                age_rating = cr["rating"]
+                break
+    if not age_rating and cr_results:
+        age_rating = cr_results[0].get("rating")
+
+    cast_list = []
+    for c in ep.get("credits", {}).get("cast", [])[:10]:
+        cast_list.append({
+            "name": c.get("name"),
+            "character": c.get("character"),
+            "profile_path": f"https://image.tmdb.org/t/p/w185{c['profile_path']}" if c.get("profile_path") else None
+        })
+
+    # Guest stars (episode-specific actors not in the main cast)
+    guest_stars_list = []
+    for c in ep.get("guest_stars", [])[:10]:
+        guest_stars_list.append({
+            "name": c.get("name"),
+            "character": c.get("character"),
+            "profile_path": f"https://image.tmdb.org/t/p/w185{c['profile_path']}" if c.get("profile_path") else None
+        })
+
+    # Directors from episode crew
+    directors = [c.get("name") for c in ep.get("credits", {}).get("crew", []) if c.get("job") == "Director" and c.get("name")]
+
+    still_path = ep.get("still_path")
+    backdrop_path = show_data.get("backdrop_path")
+    show_poster_path = show_data.get("poster_path")
+
+    season_poster_path = None
+    for s in show_data.get("seasons", []):
+        if s.get("season_number") == season:
+            season_poster_path = s.get("poster_path")
+            break
+    if not season_poster_path:
+        season_poster_path = show_poster_path
+
+    # Fetch external ratings for the episode (or fallback to show)
+    ep_imdb_id = ep.get("external_ids", {}).get("imdb_id")
+    show_imdb_id = show_data.get("external_ids", {}).get("imdb_id")
+    omdb_ratings = fetch_episode_external_ratings(
+        ep_imdb_id=ep_imdb_id,
+        show_imdb_id=show_imdb_id,
+        show_tmdb_id=show_tmdb_id,
+        season=season,
+        episode=episode
+    )
+
+    return {
+        "media_type": "episode",
+        "show_tmdb_id": show_tmdb_id,
+        "show_name": show_data.get("name") or show_data.get("original_name"),
+        "show_year": (show_data.get("first_air_date") or "")[:4],
+        "show_poster_path": f"https://image.tmdb.org/t/p/w500{show_poster_path}" if show_poster_path else None,
+        "season_poster_path": f"https://image.tmdb.org/t/p/w500{season_poster_path}" if season_poster_path else None,
+        "backdrop_path": f"https://image.tmdb.org/t/p/w1280{backdrop_path}" if backdrop_path else None,
+        "still_path": f"https://image.tmdb.org/t/p/w780{still_path}" if still_path else None,
+        "title": ep.get("name"),
+        "season": season,
+        "episode": episode,
+        "overview": ep.get("overview") or "",
+        "air_date": ep.get("air_date"),
+        "runtime": ep.get("runtime"),
+        "tmdb_vote_average": round(ep.get("vote_average", 0), 1),
+        "tmdb_vote_count": ep.get("vote_count", 0),
+        "ratings": omdb_ratings,
+        "directors": directors,
+        "cast": cast_list,
+        "guest_stars": guest_stars_list,
+        "genres": [g.get("name") for g in show_data.get("genres", []) if g.get("name")],
+        "age_rating": age_rating
+    }
+
+@app.get("/api/media/season_details")
+def get_season_details(show_tmdb_id: int, season: int, authorization: str = Depends(verify_api_key)):
+    """Get season details with episode list from TMDB."""
+    sync_lang = os.getenv("SYNC_LANGUAGE", "es")
+    season_url = f"https://api.themoviedb.org/3/tv/{show_tmdb_id}/season/{season}?language={sync_lang}"
+    try:
+        res = tmdb_get(season_url, timeout=8)
+        if res.status_code != 200:
+            return JSONResponse(status_code=res.status_code, content={"status": "error", "message": "TMDB season error"})
+        season_data = res.json()
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    # Get show for backdrop
+    show_url = f"https://api.themoviedb.org/3/tv/{show_tmdb_id}?language={sync_lang}"
+    show_data = {}
+    try:
+        sr = tmdb_get(show_url, timeout=6)
+        if sr.status_code == 200:
+            show_data = sr.json()
+    except Exception:
+        pass
+
+    poster_path = season_data.get("poster_path") or show_data.get("poster_path")
+    backdrop_path = show_data.get("backdrop_path")
+
+    overview = season_data.get("overview") or ""
+    if not overview:
+        try:
+            en_res = tmdb_get(f"https://api.themoviedb.org/3/tv/{show_tmdb_id}/season/{season}?language=en-US", timeout=4)
+            if en_res.status_code == 200:
+                overview = en_res.json().get("overview") or ""
+        except Exception:
+            pass
+    if not overview:
+        overview = show_data.get("overview") or ""
+
+    episodes_out = []
+    for ep in season_data.get("episodes", []):
+        sp = ep.get("still_path")
+        episodes_out.append({
+            "episode_number": ep.get("episode_number"),
+            "name": ep.get("name"),
+            "overview": ep.get("overview"),
+            "air_date": ep.get("air_date"),
+            "runtime": ep.get("runtime"),
+            "still_path": f"https://image.tmdb.org/t/p/w300{sp}" if sp else None,
+            "vote_average": round(ep.get("vote_average", 0), 1)
+        })
+
+    season_vote_avg = round(season_data.get("vote_average", 0), 1)
+    season_vote_cnt = season_data.get("vote_count", 0)
+    show_vote_avg = round(show_data.get("vote_average", 0), 1)
+    show_vote_cnt = show_data.get("vote_count", 0)
+
+    return {
+        "show_tmdb_id": show_tmdb_id,
+        "show_name": show_data.get("name") or show_data.get("original_name"),
+        "show_year": (show_data.get("first_air_date") or "")[:4],
+        "season_number": season,
+        "season_name": season_data.get("name"),
+        "overview": overview,
+        "air_date": season_data.get("air_date"),
+        "vote_average": season_vote_avg if season_vote_avg > 0 else show_vote_avg,
+        "vote_count": season_vote_cnt if season_vote_cnt > 0 else show_vote_cnt,
+        "poster_path": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None,
+        "backdrop_path": f"https://image.tmdb.org/t/p/w1280{backdrop_path}" if backdrop_path else None,
+        "episodes": episodes_out
+    }
+
+@app.get("/api/media/show_seasons")
+def get_show_seasons(show_tmdb_id: int, authorization: str = Depends(verify_api_key)):
+    """Get show seasons list from TMDB."""
+    sync_lang = os.getenv("SYNC_LANGUAGE", "es")
+    show_url = f"https://api.themoviedb.org/3/tv/{show_tmdb_id}?language={sync_lang}"
+    try:
+        res = tmdb_get(show_url, timeout=8)
+        if res.status_code != 200:
+            return JSONResponse(status_code=res.status_code, content={"status": "error", "message": "TMDB show error"})
+        show_data = res.json()
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    backdrop_path = show_data.get("backdrop_path")
+    poster_path = show_data.get("poster_path")
+    seasons_out = []
+    for s in show_data.get("seasons", []):
+        sp = s.get("poster_path")
+        seasons_out.append({
+            "season_number": s.get("season_number"),
+            "name": s.get("name"),
+            "overview": s.get("overview"),
+            "air_date": s.get("air_date"),
+            "episode_count": s.get("episode_count"),
+            "poster_path": f"https://image.tmdb.org/t/p/w342{sp}" if sp else None,
+            "vote_average": round(s.get("vote_average", 0), 1)
+        })
+
+    return {
+        "show_tmdb_id": show_tmdb_id,
+        "show_name": show_data.get("name") or show_data.get("original_name"),
+        "show_year": (show_data.get("first_air_date") or "")[:4],
+        "poster_path": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None,
+        "backdrop_path": f"https://image.tmdb.org/t/p/w1280{backdrop_path}" if backdrop_path else None,
+        "seasons": seasons_out
+    }
+
 @app.post("/api/manual_add")
 def manual_add(req: ManualAddRequest, authorization: str = Depends(verify_api_key)):
     if os.getenv("DEBUG") == "true":
@@ -4022,6 +4694,8 @@ def get_config():
         "plex_url": PLEX_URL,
         "plex_token": _mask(PLEX_TOKEN),
         "tmdb_api_key": _mask(TMDB_API_KEY),
+        "omdb_api_key": _mask(OMDB_API_KEY),
+        "mdblist_api_key": _mask(MDBLIST_API_KEY),
         "sync_language": os.getenv("SYNC_LANGUAGE", "es"),
         "dashboard_language": os.getenv("DASHBOARD_LANGUAGE", "auto"),
         "plex_client_id": PLEX_CLIENT_ID,
@@ -4065,6 +4739,8 @@ class ConfigPayload(BaseModel):
     plex_url: str
     plex_token: str
     tmdb_api_key: str
+    omdb_api_key: Optional[str] = ""
+    mdblist_api_key: Optional[str] = ""
     sync_language: str
     dashboard_language: str
     plex_client_id: str
@@ -4126,6 +4802,8 @@ async def save_config(payload: ConfigPayload):
         env_vars["PLEX_URL"] = payload.plex_url
         if not _is_masked(payload.plex_token):   env_vars["PLEX_TOKEN"]     = payload.plex_token
         if not _is_masked(payload.tmdb_api_key): env_vars["TMDB_API_KEY"]   = payload.tmdb_api_key
+        if not _is_masked(payload.omdb_api_key):    env_vars["OMDB_API_KEY"]    = payload.omdb_api_key or ""
+        if not _is_masked(payload.mdblist_api_key): env_vars["MDBLIST_API_KEY"] = payload.mdblist_api_key or ""
         env_vars["SYNC_LANGUAGE"] = payload.sync_language
         env_vars["DASHBOARD_LANGUAGE"] = payload.dashboard_language
         env_vars["PLEX_CLIENT_ID"] = payload.plex_client_id
@@ -4174,8 +4852,12 @@ async def save_config(payload: ConfigPayload):
         # Create a dict of variables we need to update in the file
         updates = {
             "PLEX_URL": payload.plex_url,
+            "HAS_PLEX_PASS": "true" if has_plex_pass else "false",
+            "PLEX_ACCOUNT_ID": env_vars.get("PLEX_ACCOUNT_ID", ""),
             "PLEX_TOKEN": env_vars.get("PLEX_TOKEN", payload.plex_token),
             "TMDB_API_KEY": env_vars.get("TMDB_API_KEY", payload.tmdb_api_key),
+            "OMDB_API_KEY": env_vars.get("OMDB_API_KEY", payload.omdb_api_key or ""),
+            "MDBLIST_API_KEY": env_vars.get("MDBLIST_API_KEY", payload.mdblist_api_key or ""),
             "SYNC_LANGUAGE": payload.sync_language,
             "DASHBOARD_LANGUAGE": payload.dashboard_language,
             "PLEX_CLIENT_ID": payload.plex_client_id,
@@ -4227,8 +4909,20 @@ async def save_config(payload: ConfigPayload):
                 
             k = stripped.split("=", 1)[0].strip()
             if k in updates:
-                safe_val = str(updates[k]).replace('\n', '').replace('\r', '')
-                new_env_lines.append(f'{k}="{safe_val}"\n')
+                safe_val = str(updates[k]).replace('\n', '').replace('\r', '').strip()
+                unquoted_keys = {
+                    "PLEX_URL", "PLEX_TOKEN", "PLEX_CLIENT_ID", "HAS_PLEX_PASS",
+                    "TMDB_API_KEY", "OMDB_API_KEY", "MDBLIST_API_KEY",
+                    "SALT", "WEB_SALT", "WEB_HASH", "API_HASH", "API_TOKEN_RAW",
+                    "AUTO_UPDATE", "NOTIFY_UPDATES", "DEBUG", "FANART_MASK_OPACITY",
+                    "DELETED_HISTORY_RETENTION_DAYS"
+                }
+                if not safe_val:
+                    new_env_lines.append(f'{k}=\n')
+                elif k in unquoted_keys:
+                    new_env_lines.append(f'{k}={safe_val}\n')
+                else:
+                    new_env_lines.append(f'{k}="{safe_val}"\n')
                 updated_keys.add(k)
                 # update memory
                 os.environ[k] = safe_val
@@ -4238,8 +4932,20 @@ async def save_config(payload: ConfigPayload):
         # Append any new keys that weren't in the file
         for k, v in updates.items():
             if k not in updated_keys:
-                safe_val = str(v).replace('\n', '').replace('\r', '')
-                new_env_lines.append(f'{k}="{safe_val}"\n')
+                safe_val = str(v).replace('\n', '').replace('\r', '').strip()
+                unquoted_keys = {
+                    "PLEX_URL", "PLEX_TOKEN", "PLEX_CLIENT_ID", "HAS_PLEX_PASS",
+                    "TMDB_API_KEY", "OMDB_API_KEY", "MDBLIST_API_KEY",
+                    "SALT", "WEB_SALT", "WEB_HASH", "API_HASH", "API_TOKEN_RAW",
+                    "AUTO_UPDATE", "NOTIFY_UPDATES", "DEBUG", "FANART_MASK_OPACITY",
+                    "DELETED_HISTORY_RETENTION_DAYS"
+                }
+                if not safe_val:
+                    new_env_lines.append(f'{k}=\n')
+                elif k in unquoted_keys:
+                    new_env_lines.append(f'{k}={safe_val}\n')
+                else:
+                    new_env_lines.append(f'{k}="{safe_val}"\n')
                 os.environ[k] = safe_val
                 
         # Unhide file on Windows before writing
@@ -4332,6 +5038,8 @@ class SetupData(BaseModel):
     has_plex_pass: bool
     password: str
     tmdb_api_key: str
+    omdb_api_key: Optional[str] = ""
+    mdblist_api_key: Optional[str] = ""
     dashboard_language: str = "auto"
     sync_language: str = "en"
     poster_pref: str = "show"
@@ -4357,6 +5065,9 @@ async def test_plex(req: TestPlexRequest, authorization: Optional[str] = Header(
         parsed = urlparse(clean_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             return {"success": False, "error": "Invalid URL. Protocol must be http or https"}
+        host_lower = parsed.hostname.lower()
+        if host_lower in ("169.254.169.254", "metadata.google.internal") or host_lower.startswith("169.254."):
+            return {"success": False, "error": "Access to cloud metadata addresses is prohibited"}
         async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
             res = await client.get(f"{clean_url}/identity")
             if res.status_code == 200:
@@ -4366,6 +5077,9 @@ async def test_plex(req: TestPlexRequest, authorization: Optional[str] = Header(
         return {"success": False, "error": sanitize_log(str(e))}
 
 class TestTmdbRequest(BaseModel):
+    api_key: str
+
+class TestApiKeyRequest(BaseModel):
     api_key: str
 
 @app.post("/api/setup/test-tmdb")
@@ -4388,6 +5102,58 @@ async def test_tmdb(req: TestTmdbRequest, authorization: Optional[str] = Header(
             if res.status_code == 200:
                 return {"success": True}
             return {"success": False, "status": res.status_code}
+    except Exception as e:
+        return {"success": False, "error": sanitize_log(str(e))}
+
+@app.post("/api/setup/test-omdb")
+async def test_omdb(req: TestApiKeyRequest, authorization: Optional[str] = Header(None), syncpk_session: Optional[str] = Cookie(None)):
+    if os.path.exists(ENV_PATH):
+        try:
+            verify_api_key(authorization=authorization, syncpk_session=syncpk_session)
+        except Exception:
+            raise HTTPException(status_code=403, detail="Not authorized")
+    key = (req.api_key or "").strip()
+    if not key:
+        return {"success": False, "error": "API Key is required"}
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
+            res = await client.get(f"http://www.omdbapi.com/?apikey={key}&i=tt0944947")
+            if res.status_code == 200:
+                data = res.json()
+                if data.get("Response") == "True":
+                    return {"success": True}
+                return {"success": False, "error": data.get("Error", "Invalid API key!")}
+            elif res.status_code == 401:
+                return {"success": False, "error": "Invalid API key!"}
+            return {"success": False, "status": res.status_code}
+    except Exception as e:
+        return {"success": False, "error": sanitize_log(str(e))}
+
+@app.post("/api/setup/test-mdblist")
+async def test_mdblist(req: TestApiKeyRequest, authorization: Optional[str] = Header(None), syncpk_session: Optional[str] = Cookie(None)):
+    if os.path.exists(ENV_PATH):
+        try:
+            verify_api_key(authorization=authorization, syncpk_session=syncpk_session)
+        except Exception:
+            raise HTTPException(status_code=403, detail="Not authorized")
+    key = (req.api_key or "").strip()
+    if not key:
+        return {"success": False, "error": "API Key is required"}
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
+            res = await client.get(f"https://mdblist.com/api/?apikey={key}&i=tt0944947")
+            if res.status_code == 200:
+                data = res.json()
+                if isinstance(data, dict) and str(data.get("response", "")).lower() == "false":
+                    return {"success": False, "error": data.get("error") or data.get("description") or "Invalid API Key"}
+                return {"success": True}
+            else:
+                try:
+                    data = res.json()
+                    err = data.get("error") or data.get("description") or f"Error {res.status_code}"
+                    return {"success": False, "error": err, "status": res.status_code}
+                except Exception:
+                    return {"success": False, "status": res.status_code}
     except Exception as e:
         return {"success": False, "error": sanitize_log(str(e))}
 
@@ -4437,6 +5203,8 @@ async def process_setup(data: SetupData):
         "WEB_HASH=": f"WEB_HASH={web_hash}",
         "API_HASH=": f"API_HASH={api_hash}",
         "TMDB_API_KEY=": f"TMDB_API_KEY={data.tmdb_api_key}",
+        "OMDB_API_KEY=": f"OMDB_API_KEY={data.omdb_api_key or ''}",
+        "MDBLIST_API_KEY=": f"MDBLIST_API_KEY={data.mdblist_api_key or ''}",
         "SYNC_LANGUAGE=": f'SYNC_LANGUAGE="{data.sync_language}"',
         "DASHBOARD_LANGUAGE=": f'DASHBOARD_LANGUAGE="{data.dashboard_language}"',
         "POSTER_PREF=": f'POSTER_PREF="{data.poster_pref}"',
@@ -4475,12 +5243,6 @@ async def process_setup(data: SetupData):
         return {"error": f"Error al escribir en disco: {str(e)}"}
 
     # Hot reload configuration
-    try:
-        if os.path.exists(ENV_PATH + '.bak') and os.name == 'nt':
-            ctypes.windll.kernel32.SetFileAttributesW(ENV_PATH + '.bak', 128)
-        shutil.copyfile(ENV_PATH, ENV_PATH + '.bak')
-    except Exception:
-        pass
     reload_settings()        
 
     # Now that we have Plex data and the configuration is in memory, we start the tasks.
@@ -4498,8 +5260,8 @@ async def process_setup(data: SetupData):
     
     # We assign the HttpOnly cookie using the web_hash generated above
     response.set_cookie(
-        key="syncpk_session", 
-        value=web_hash,
+        key="syncpk_session",
+        value=make_session_cookie(),
         httponly=True,       # The JS frontend will not be able to read it (XSS protection)
         samesite="lax",      # Basic CSRF Protection
         max_age=60*60*24*30  # Expires in 30 days (adjust it to your liking)
@@ -4640,5 +5402,38 @@ def serve_index():
 
 # Assemble the static files last for the rest of the resources (CSS, JS, images...)
 os.makedirs(CACHE_PATH, exist_ok=True)
-app.mount("/cache", StaticFiles(directory=CACHE_PATH), name="cache")
+
+@app.get("/cache/{folder}/{filename}")
+async def get_cached_media(
+    folder: str, 
+    filename: str, 
+    request: Request,
+    token: Optional[str] = Query(None)
+):
+    if WEB_HASH:
+        session = request.cookies.get("syncpk_session")
+        auth_header = request.headers.get("Authorization")
+        is_authed = False
+        if session and is_valid_session(session):
+            is_authed = True
+        elif auth_header and auth_header.startswith("Basic "):
+            hdr_token = auth_header.replace("Basic ", "").strip()
+            if API_HASH and hmac.compare_digest(hashlib.sha256((hdr_token + SALT).encode()).hexdigest(), API_HASH):
+                is_authed = True
+        elif token:
+            if API_HASH and hmac.compare_digest(hashlib.sha256((token + SALT).encode()).hexdigest(), API_HASH):
+                is_authed = True
+
+        if not is_authed:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    safe_base = os.path.abspath(CACHE_PATH)
+    safe_target = os.path.abspath(os.path.join(CACHE_PATH, folder, filename))
+    if not safe_target.startswith(safe_base):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if not os.path.exists(safe_target) or not os.path.isfile(safe_target):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    return FileResponse(safe_target)
+
 app.mount("/", StaticFiles(directory="static"), name="static")

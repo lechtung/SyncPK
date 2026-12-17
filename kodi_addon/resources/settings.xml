@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <settings>
     <category label="Servidor SyncPK">
-        <setting id="server_url" type="text" label="URL del Webhook (ej: http://IP:8000/webhook/kodi)" default="http://192.168.178.206:8000/webhook/kodi"/>
-        <setting id="server_password" type="text" option="hidden" label="Contraseña del Servidor (opcional)" default=""/>
+        <setting id="server_url" type="text" label="URL del Webhook (ej: http://IP:8000/webhook/kodi)" default="http://localhost:8000/webhook/kodi"/>
+        <setting id="server_password" type="text" option="hidden" label="API Token del Servidor (opcional)" default=""/>
     </category>
     <category label="Sincronización (Kodi &lt;- Servidor)">
         <setting id="sync_on_startup" type="bool" label="Sincronizar al iniciar Kodi" default="true" />

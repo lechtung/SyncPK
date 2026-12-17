@@ -33,7 +33,7 @@ SyncPK was created to eliminate these compromises completely:
 
 - 🔄 **Real-Time Two-Way Sync:** Instant synchronization between Kodi and Plex with loop prevention.
 - 📅 **Batch Date Editing & Advanced Scopes:** Change watch dates per episode, season, or entire series with smart distribution (fixed, random, or between dates).
-- 🎨 **Modern Dark Web UI:** High-performance dashboard with watch metrics, calendar filtering, and local TMDB poster caching.
+- 🎨 **Modern Dark Web UI:** High-performance dashboard with watch metrics, year & month dropdown filtering, and local TMDB poster caching.
 - ⚙️ **Automated Webhooks & Background Polling:** Instant webhooks with automatic background fallback polling for Plex Pass and non-Plex Pass setups.
 - 🌐 **Multilingual Support:** Fully localized in 8 languages (English, Spanish, German, French, Italian, Portuguese, Chinese, Japanese).
 
@@ -286,8 +286,8 @@ Once the server is running, you need to install the Kodi addon on your media pla
 
   > 💡 **Important Rollback Notes:**
   > - `/opt/syncpk.prev` is temporary and gets overwritten during the next update execution.
-  > - If the update introduced database schema migrations, you must also restore the database backup created before the update from `/var/backups/syncpk/` (see Restore section below).
-  > - If automatic updates are enabled, temporarily disable them or configure the version in dashboard settings to prevent the scheduled updater from immediately upgrading again.
+  > - If you need to restore your previous database state after a rollback, restore the database backup created before the update from `/var/backups/syncpk/` (see Restore section below).
+  > - If automatic updates are enabled, temporarily disable them in dashboard settings to prevent the scheduled updater from immediately upgrading again.
 - **View Logs**: To troubleshoot, run `journalctl -u syncpk-server -f` (Baremetal/LXC) or `docker compose logs -f` (Docker).
 - **Custom Port/Host (Baremetal)**: To change the listening port or IP, create a systemd drop-in override:
   ```bash

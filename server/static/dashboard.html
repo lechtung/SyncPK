@@ -21,13 +21,13 @@
 
     <!-- LOGIN OVERLAY -->
     <div id="login-overlay" class="overlay">
-        <form class="login-box glass-panel" id="login-form">
+        <form class="login-box glass-panel" id="login-form" onsubmit="event.preventDefault(); doLogin();">
             <h2 data-i18n="login_title">SyncPK</h2>
             <p data-i18n="login_desc">Enter your Master Password</p>
             <input type="password" id="password-input" placeholder="Password...">
-            <button id="login-btn" data-i18n="login_btn">Login</button>
+            <button id="login-btn" type="submit" data-i18n="login_btn">Login</button>
             <p id="login-error" class="error-text hidden" data-i18n="login_error">Incorrect password</p>
-    </div>
+        </form>
     </div>
 
     <!-- MAIN DASHBOARD -->
@@ -123,7 +123,7 @@
                     <div id="settings-menu-btn"
                         style="cursor: pointer; flex: 1; background: var(--panel-bg); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; display: flex; justify-content: center; align-items: center; padding: 12px; transition: background 0.2s;">
                         <i class="fas fa-cog" style="font-size: 1.2rem; color: var(--text-primary);"></i>
-                        <span style="margin-left: 8px; font-size: 0.9rem;" data-i18n="fab_config">Ajustes</span>
+                        <span style="margin-left: 8px; font-size: 0.9rem;" data-i18n="fab_config">Settings</span>
                     </div>
                 </div>
             </div>
@@ -160,50 +160,6 @@
 
         <div id="loading-spinner" class="spinner hidden"></div>
 
-    </div>
-
-    <!-- LOADING OVERLAY -->
-    <div id="loading-overlay" class="overlay hidden" style="z-index: 9999;">
-        <div class="login-box glass-panel" style="text-align:center; max-width: 400px; width: 90%;">
-            <div id="loading-overlay-icon" style="margin-bottom: 20px;">
-                <div class="spinner-premium" style="margin: 0 auto;"></div>
-            </div>
-            <h3 id="overlay-title" style="margin-top:0; margin-bottom:10px; color: #fff;">Processing</h3>
-            <p id="overlay-subtitle" style="color:#aaa; font-size:0.9rem; margin:0;">Please wait...</p>
-        </div>
-    </div>
-
-    <!-- UPDATE MODAL (System Update) -->
-    <div id="update-modal" class="overlay hidden" style="z-index: 9000;">
-        <div class="login-box glass-panel" style="text-align:center; max-width: 450px; width: 90%;">
-            <div style="color: #17B2E7; margin-bottom: 16px;">
-                <i class="fas fa-arrow-alt-circle-up" style="font-size: 3rem;"></i>
-            </div>
-            <h2 data-i18n="update_available">Update Available</h2>
-            <p id="update-subtitle" style="color:#aaa; font-size:0.95rem; margin-bottom: 24px;">A new version is
-                available.</p>
-
-            <div
-                style="display: flex; flex-direction: column; gap: 12px; margin-bottom: 20px; align-items: flex-start; text-align: left; background: rgba(0,0,0,0.2); padding: 15px; border-radius: 8px;">
-                <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
-                    <input type="checkbox" id="updateIgnoreVersion">
-                    <span style="font-size: 0.85rem; color: #ccc;" data-i18n="update_ignore_version">Ignore this version
-                        completely</span>
-                </label>
-                <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
-                    <input type="checkbox" id="updateNeverNotify">
-                    <span style="font-size: 0.85rem; color: #ccc;" data-i18n="update_never_notify">Never notify me
-                        again</span>
-                </label>
-            </div>
-
-            <div class="modal-buttons" style="justify-content: center;">
-                <button id="update-dismiss-btn" data-i18n="btn_later"
-                    style="background: rgba(255,255,255,0.1);">Later</button>
-                <button id="update-now-btn" data-i18n="btn_update_now" style="background: var(--accent);">Update
-                    Now</button>
-            </div>
-        </div>
     </div>
 
     <!-- EDIT MODAL -->
@@ -398,7 +354,7 @@
             <div id="fix-episode-fields" class="hidden" style="margin-bottom: 16px; display: flex; gap: 12px; text-align: left;">
                 <div style="flex: 1;">
                     <label data-i18n="manual_season" style="margin-bottom: 6px; color: #aaa; font-size: 0.85rem; display: block;">Season:</label>
-                    <input type="number" id="fix-season-input" min="1" value="1" style="width: 100%; padding: 8px 12px;">
+                    <input type="number" id="fix-season-input" min="0" value="1" style="width: 100%; padding: 8px 12px;">
                 </div>
                 <div style="flex: 1;">
                     <label data-i18n="manual_episode" style="margin-bottom: 6px; color: #aaa; font-size: 0.85rem; display: block;">Episode:</label>
@@ -463,6 +419,7 @@
                 <span id="bulk-progress-warning-text" style="color: #e5a00d; font-weight: 500; font-size: 0.9rem;">⚠️
                     Waiting 60 seconds (Plex Rate Limit)</span>
             </div>
+            <button id="bulk-progress-close-btn" class="c-filter-btn" style="margin-top: 16px; width: 100%;" data-i18n="btn_close">Close</button>
         </div>
     </div>
 
@@ -514,6 +471,117 @@
             <div class="modal-buttons">
                 <button id="confirm-no-btn" data-i18n="confirm_no">Cancel</button>
                 <button id="confirm-yes-btn" style="background:var(--danger);" data-i18n="confirm_yes">Delete</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- MEDIA DETAIL MODAL -->
+    <div id="media-detail-modal" class="overlay hidden" style="z-index: 9998;">
+        <!-- LOADING FLOTANTE: Solo spinner y texto sobre fondo desenfocado (sin ventana ni botón X) -->
+        <div id="media-detail-loading" class="media-detail-loading-standalone hidden">
+            <div class="spinner-premium" style="margin: 0 auto 16px auto;"></div>
+            <div class="media-detail-loading-text" data-i18n="media_detail_loading">Loading info...</div>
+        </div>
+
+        <div class="media-detail-wrapper hidden" id="media-detail-wrapper">
+            <div class="media-detail-box glass-panel" id="media-detail-box">
+                <!-- Botón X integrado DENTRO de la ventana en la esquina superior derecha -->
+                <button id="media-detail-close-btn" class="media-detail-close-btn" data-i18n-title="action_close" aria-label="Close" title="Close (Esc)">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="18" y1="6" x2="6" y2="18"></line>
+                        <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                </button>
+
+                <div id="media-detail-error" class="media-detail-error hidden">
+                    <div style="font-size: 2.2rem; margin-bottom: 12px;">⚠️</div>
+                    <div id="media-detail-error-msg" class="media-detail-error-text" data-i18n="media_detail_error">Could not load data.</div>
+                    <button id="media-detail-retry-btn" class="c-filter-btn" style="margin-top: 16px;" data-i18n="btn_close">Close</button>
+                </div>
+
+                <div id="media-detail-content" class="media-detail-content hidden">
+                    <!-- BACK BUTTON - Permanently hidden (navigation via clickable titles) -->
+                    <div id="media-detail-nav" class="media-detail-nav hidden" style="display:none !important;">
+                        <button id="media-detail-back-btn" class="media-nav-back-btn" type="button">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                            <span id="media-detail-back-label" data-i18n="btn_back">Back</span>
+                        </button>
+                        <div id="media-detail-breadcrumb" class="media-breadcrumb-trail" style="display:none"></div>
+                    </div>
+
+                    <!-- HERO SECTION WITH BACKDROP -->
+                    <div class="media-detail-hero">
+                        <div id="media-detail-backdrop" class="media-detail-backdrop"></div>
+                        <div class="media-detail-backdrop-gradient"></div>
+
+                        <div class="media-detail-hero-inner">
+                            <!-- Poster -->
+                            <div class="media-detail-poster-wrap">
+                                <img id="media-detail-poster" class="media-detail-poster" src="" alt="Poster">
+                            </div>
+
+                            <!-- Header Info -->
+                            <div class="media-detail-header-info">
+                                <div class="media-detail-title-line">
+                                    <h2 id="media-detail-title" class="media-detail-title"></h2>
+                                    <span id="media-detail-year" class="media-detail-year"></span>
+                                </div>
+
+                                <div id="media-detail-tagline" class="media-detail-tagline"></div>
+
+                                <!-- Badges (Age, Type, Genres, Status, Seasons/Runtime) -->
+                                <div class="media-detail-badges-row">
+                                    <span id="media-detail-age" class="media-pill media-pill-age hidden"></span>
+                                    <span id="media-detail-type" class="media-pill media-pill-type"></span>
+                                    <div id="media-detail-genres" class="media-detail-genres-wrap"></div>
+                                    <span id="media-detail-status" class="media-pill media-pill-status"></span>
+                                    <span id="media-detail-seasons-runtime" class="media-pill media-pill-duration"></span>
+                                </div>
+
+                                <!-- Multi-Platform Ratings -->
+                                <div id="media-detail-ratings" class="media-detail-ratings-row">
+                                    <!-- TMDB, IMDb, RT, Metacritic pills injected here -->
+                                </div>
+
+                                <!-- Button to view seasons (only in show view) -->
+                                <div id="media-detail-seasons-btn-area" class="media-detail-seasons-btn-area hidden"></div>
+
+                                <!-- SyncPK Local Watch Event -->
+                                <div id="media-detail-sync-info" class="media-detail-sync-info"></div>
+                            </div>
+                        </div>
+
+                    </div>
+
+                    <!-- BODY SECTION: Overview, Creators, Cast, Seasons/Episodes -->
+                    <div class="media-detail-body">
+                        <!-- Overview section (Sinopsis) - FIRST -->
+                        <div id="media-detail-overview-section" class="media-detail-section">
+                            <h4 class="media-detail-heading" data-i18n="media_detail_overview_title">Synopsis</h4>
+                            <p id="media-detail-overview" class="media-detail-overview"></p>
+                        </div>
+
+                        <!-- Creators section -->
+                        <div id="media-detail-creators-section" class="media-detail-section">
+                            <h4 id="media-detail-creators-label" class="media-detail-heading" data-i18n="media_detail_creators_title">Creators</h4>
+                            <div id="media-detail-creators" class="media-detail-creators-text"></div>
+                        </div>
+
+                        <!-- Cast section -->
+                        <div id="media-detail-cast-section" class="media-detail-section">
+                            <h4 class="media-detail-heading" data-i18n="media_detail_cast_title">Cast</h4>
+                            <div id="media-detail-cast" class="media-detail-cast-scroll">
+                                <!-- Cast cards injected here -->
+                            </div>
+                        </div>
+
+                        <!-- Seasons or Episodes List section -->
+                        <div id="media-detail-seasons-section" class="media-detail-section hidden">
+                            <h4 id="media-detail-seasons-heading" class="media-detail-heading" data-i18n="media_detail_seasons_title">Seasons</h4>
+                            <div id="media-detail-seasons-list" class="media-detail-seasons-list"></div>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
@@ -571,7 +639,7 @@
                     <label data-i18n="manual_season"
                         style="margin-top:0; margin-bottom: 8px; color: #aaa; font-size: 0.85rem;"
                         class="field-label">Season:</label>
-                    <input type="number" id="manual-season" min="1" value="1" style="width:100%;">
+                    <input type="number" id="manual-season" min="0" value="1" style="width:100%;">
                 </div>
                 <div style="flex:1;">
                     <label data-i18n="manual_episode"
@@ -622,7 +690,7 @@
             <div id="final-sys" class="tab-content active">
                 <div class="inner-panel">
                     <div class="inner-panel-title"><i class="fas fa-network-wired"></i> <span
-                            data-i18n="config_panel_plex">Credenciales de Plex</span></div>
+                            data-i18n="config_panel_plex">Plex Credentials</span></div>
                     <div class="input-group">
                         <label style="margin-bottom: 8px; color: #aaa; font-size: 0.85rem;">Plex URL:</label>
                         <input type="text" id="config-plex-url" class="config-input"
@@ -654,7 +722,7 @@
                     <div id="webhooks-toggle-container" style="display: none; margin-top: 20px;">
                         <button id="webhooks-toggle-btn" onclick="toggleWebhooks()"
                             style="background:transparent; border:none; color:var(--accent); cursor:pointer; font-size:0.85rem; padding: 0; display:flex; align-items:center; gap: 6px; width: auto;">
-                            <i class="fas fa-link"></i> <span data-i18n="show_webhooks">Mostrar Webhooks</span>
+                            <i class="fas fa-link"></i> <span data-i18n="show_webhooks">Show Webhooks</span>
                         </button>
                         <div id="webhooks-content" class="hidden"
                             style="margin-top: 15px; animation: fadeIn 0.3s ease;">
@@ -684,7 +752,7 @@
 
                 <div class="inner-panel">
                     <div class="inner-panel-title"><i class="fas fa-lock"></i> <span
-                            data-i18n="config_panel_security">Seguridad</span></div>
+                            data-i18n="config_panel_security">Security</span></div>
                     <div class="input-group" style="margin-bottom: 0;">
                         <label style="margin-bottom: 8px; color: #aaa; font-size: 0.85rem;"
                             data-i18n="config_master_password" class="field-label">Master Password:</label>
@@ -737,7 +805,39 @@
                             Externas</span></div>
                     <div class="input-group">
                         <label style="margin-bottom: 8px; color: #aaa; font-size: 0.85rem;">TMDB API Key:</label>
-                        <input type="text" id="config-tmdb-api" class="config-input" placeholder="TMDB v3 API Key">
+                        <div style="display:flex; gap: 8px; align-items: stretch;">
+                            <input type="text" id="config-tmdb-api" class="config-input" style="flex:1; margin-bottom: 0;" placeholder="TMDB v3 API Key">
+                            <button id="config-test-tmdb-btn" class="icon-action-btn" type="button"
+                                style="margin-bottom: 0; display:flex; align-items:center; justify-content:center;"
+                                data-i18n-title="setup_btn_test" title="Test">
+                                <i class="fas fa-plug" style="color:var(--accent);"></i>
+                            </button>
+                        </div>
+                        <div id="config-tmdb-status" class="test-feedback" style="display:none; margin-top:6px;"></div>
+                    </div>
+                    <div class="input-group">
+                        <label style="margin-bottom: 8px; color: #aaa; font-size: 0.85rem;" data-i18n="config_omdb_api_label">OMDb API Key (Opcional):</label>
+                        <div style="display:flex; gap: 8px; align-items: stretch;">
+                            <input type="text" id="config-omdb-api" class="config-input" style="flex:1; margin-bottom: 0;" placeholder="OMDb API Key">
+                            <button id="config-test-omdb-btn" class="icon-action-btn" type="button"
+                                style="margin-bottom: 0; display:flex; align-items:center; justify-content:center;"
+                                data-i18n-title="setup_btn_test" title="Test">
+                                <i class="fas fa-plug" style="color:var(--accent);"></i>
+                            </button>
+                        </div>
+                        <div id="config-omdb-status" class="test-feedback" style="display:none; margin-top:6px;"></div>
+                    </div>
+                    <div class="input-group">
+                        <label style="margin-bottom: 8px; color: #aaa; font-size: 0.85rem;" data-i18n="config_mdblist_api_label">MDBList API Key (Opcional):</label>
+                        <div style="display:flex; gap: 8px; align-items: stretch;">
+                            <input type="text" id="config-mdblist-api" class="config-input" style="flex:1; margin-bottom: 0;" placeholder="MDBList API Key">
+                            <button id="config-test-mdblist-btn" class="icon-action-btn" type="button"
+                                style="margin-bottom: 0; display:flex; align-items:center; justify-content:center;"
+                                data-i18n-title="setup_btn_test" title="Test">
+                                <i class="fas fa-plug" style="color:var(--accent);"></i>
+                            </button>
+                        </div>
+                        <div id="config-mdblist-status" class="test-feedback" style="display:none; margin-top:6px;"></div>
                     </div>
                 </div>
 
@@ -825,18 +925,19 @@
                             <div class="c-dropdown-trigger" id="configFanartQuality-trigger">
                                 <div class="c-dropdown-bottom">
                                     <span class="c-dropdown-value" id="configFanartQuality-val"
-                                        data-i18n="quality_w342">300px (Medium)</span>
+                                        data-i18n="quality_w300">300px (Medium)</span>
                                     <span class="c-dropdown-arrow"><i class="fa-solid fa-chevron-down"></i></span>
                                 </div>
                             </div>
                             <div class="c-dropdown-menu glass-panel" id="configFanartQuality-menu">
                                 <div class="c-dropdown-item" data-value="dynamic" data-i18n="quality_dynamic">Card Size
                                     (Dynamic)</div>
-                                <div class="c-dropdown-item" data-value="w92" data-i18n="quality_w92">92px (Min)</div>
-                                <div class="c-dropdown-item" data-value="w185" data-i18n="quality_w185">185px (Low)
-                                </div>
-                                <div class="c-dropdown-item selected" data-value="w342" data-i18n="quality_w342">300px
+                                <div class="c-dropdown-item selected" data-value="w300" data-i18n="quality_w300">300px
                                     (Medium)</div>
+                                <div class="c-dropdown-item" data-value="w780" data-i18n="quality_w780">780px
+                                    (High)</div>
+                                <div class="c-dropdown-item" data-value="w1280" data-i18n="quality_w1280">1280px
+                                    (HD)</div>
                                 <div class="c-dropdown-item" data-value="original" data-i18n="quality_original">Original
                                     (Max)</div>
                             </div>
@@ -1230,6 +1331,14 @@
                     <circle cx="12" cy="12" r="10"></circle>
                     <line x1="12" y1="16" x2="12" y2="12"></line>
                     <line x1="12" y1="8" x2="12.01" y2="8"></line>
+                </svg>
+            </div>
+            <div class="fab-action" id="fab-logout" title="Logout" data-i18n-title="action_logout">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                    stroke-linejoin="round" style="width:22px;height:22px;">
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                    <polyline points="16 17 21 12 16 7"></polyline>
+                    <line x1="21" y1="12" x2="9" y2="12"></line>
                 </svg>
             </div>
         </div>
