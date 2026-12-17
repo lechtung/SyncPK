@@ -430,5 +430,22 @@
     "action_close": "Fechar",
     "btn_clear": "Limpar",
     "media_detail_directed_by": "Dirigido por",
-    "media_detail_created_by": "Criado por"
+    "media_detail_created_by": "Criado por",
+    "overlay_error": "Erro",
+    "untitled": "Sem título",
+    "setup_ratings_title": "APIs de Avaliações Externas",
+    "setup_ratings_sub": "Obtenha avaliações do IMDb, Rotten Tomatoes e Metacritic. Ambos os serviços são opcionais.",
+    "setup_omdb_label": "CHAVE API OMDB (OPCIONAL)",
+    "setup_omdb_hint": "Obtenha sua chave API gratuita da OMDb em omdbapi.com.",
+    "setup_mdblist_label": "CHAVE API MDBLIST (OPCIONAL)",
+    "setup_mdblist_hint": "Obtenha sua chave API gratuita da MDBList em mdblist.com.",
+    "setup_test_omdb_success": "Chave API OMDb válida!",
+    "setup_test_omdb_fail": "Chave API OMDb inválida.",
+    "setup_test_mdblist_success": "Chave API MDBList válida!",
+    "setup_test_mdblist_fail": "Chave API MDBList inválida.",
+    "setup_summary_omdb": "Chave OMDb",
+    "setup_summary_mdblist": "Chave MDBList",
+    "setup_summary_not_configured": "Não configurada",
+    "config_omdb_api_label": "Chave API OMDb (Opcional):",
+    "config_mdblist_api_label": "Chave API MDBList (Opcional):"
 }

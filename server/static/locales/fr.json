@@ -430,5 +430,22 @@
     "action_close": "Fermer",
     "btn_clear": "Effacer",
     "media_detail_directed_by": "Réalisé par",
-    "media_detail_created_by": "Créé par"
+    "media_detail_created_by": "Créé par",
+    "overlay_error": "Erreur",
+    "untitled": "Sans titre",
+    "setup_ratings_title": "APIs de notes externes",
+    "setup_ratings_sub": "Récupérez les notes d'IMDb, Rotten Tomatoes et Metacritic. Les deux services sont facultatifs.",
+    "setup_omdb_label": "CLÉ API OMDB (FACULTATIF)",
+    "setup_omdb_hint": "Obtenez votre clé API OMDb gratuite sur omdbapi.com.",
+    "setup_mdblist_label": "CLÉ API MDBLIST (FACULTATIF)",
+    "setup_mdblist_hint": "Obtenez votre clé API MDBList gratuite sur mdblist.com.",
+    "setup_test_omdb_success": "Clé API OMDb valide !",
+    "setup_test_omdb_fail": "Clé API OMDb invalide.",
+    "setup_test_mdblist_success": "Clé API MDBList valide !",
+    "setup_test_mdblist_fail": "Clé API MDBList invalide.",
+    "setup_summary_omdb": "Clé OMDb",
+    "setup_summary_mdblist": "Clé MDBList",
+    "setup_summary_not_configured": "Non configurée",
+    "config_omdb_api_label": "Clé API OMDb (Facultatif) :",
+    "config_mdblist_api_label": "Clé API MDBList (Facultatif) :"
 }

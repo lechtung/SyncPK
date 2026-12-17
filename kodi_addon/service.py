@@ -23,6 +23,28 @@ QUEUE_DB = os.path.join(PROFILE_PATH, 'queue.db')
 
 _queue_lock = threading.Lock()
 _sync_lock = threading.Lock()
+_suppressed_unwatch = {}  # (item_type, int_id) -> monotonic timestamp
+_suppressed_unwatch_lock = threading.Lock()
+
+def _suppress_unwatch(item_type, item_id, ttl=15.0):
+    """Remember that SyncPuller just set playcount=0 on this Kodi item so
+    SyncPKMonitor ignores the resulting VideoLibrary.OnUpdate notification."""
+    now = time.monotonic()
+    with _suppressed_unwatch_lock:
+        expired = [k for k, exp in _suppressed_unwatch.items() if exp <= now]
+        for k in expired:
+            del _suppressed_unwatch[k]
+        _suppressed_unwatch[(str(item_type), int(item_id))] = now + ttl
+
+def _is_unwatch_suppressed(item_type, item_id):
+    now = time.monotonic()
+    key = (str(item_type), int(item_id))
+    with _suppressed_unwatch_lock:
+        exp = _suppressed_unwatch.get(key)
+        if exp and exp > now:
+            del _suppressed_unwatch[key]
+            return True
+    return False
 
 def get_client_id():
     """Returns or generates a unique, persistent client UID for this Kodi instance."""
@@ -55,9 +77,13 @@ def get_db_connection():
             payload TEXT,
             created_at TEXT,
             attempts INTEGER DEFAULT 0,
-            last_error TEXT
+            last_error TEXT,
+            endpoint TEXT DEFAULT '/webhook/kodi'
         )
     """)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(webhook_queue)").fetchall()]
+    if "endpoint" not in cols:
+        conn.execute("ALTER TABLE webhook_queue ADD COLUMN endpoint TEXT DEFAULT '/webhook/kodi'")
     try:
         yield conn
         conn.commit()
@@ -108,13 +134,13 @@ def notify(msg):
     if ADDON.getSetting('show_notifications') == 'true':
         xbmc.executebuiltin(f"Notification(SyncPK, {msg}, 3000, '')")
 
-def enqueue_webhook(payload):
+def enqueue_webhook(payload, endpoint="/webhook/kodi"):
     """Enqueues failed or offline webhook payload into local SQLite queue for subsequent retries."""
     try:
         with get_db_connection() as conn:
             conn.execute(
-                "INSERT INTO webhook_queue (payload, created_at, attempts) VALUES (?, ?, 0)", 
-                (json.dumps(payload), datetime.datetime.now(datetime.timezone.utc).isoformat())
+                "INSERT INTO webhook_queue (payload, created_at, attempts, endpoint) VALUES (?, ?, 0, ?)",
+                (json.dumps(payload), datetime.datetime.now(datetime.timezone.utc).isoformat(), endpoint)
             )
         log("Webhook enqueued locally.", xbmc.LOGDEBUG)
     except Exception as e:
@@ -130,18 +156,19 @@ def process_queue():
             return
 
         host_url, token = _split_server_url(base_url)
-        webhook_url = _api_url(host_url, token, "/webhook/kodi")
 
         with get_db_connection() as conn:
             c = conn.cursor()
-            c.execute("SELECT id, payload, attempts FROM webhook_queue ORDER BY id ASC LIMIT 50")
+            c.execute("SELECT id, payload, attempts, endpoint FROM webhook_queue ORDER BY id ASC LIMIT 50")
             rows = c.fetchall()
             if not rows:
                 return
-            
+
             log(f"Processing {len(rows)} enqueued webhooks...", xbmc.LOGDEBUG)
-            for row_id, payload_str, attempts in rows:
+            for row_id, payload_str, attempts, endpoint in rows:
                 attempts = attempts or 0
+                target_path = endpoint or "/webhook/kodi"
+                webhook_url = _api_url(host_url, token, target_path)
                 try:
                     req = urllib.request.Request(webhook_url, data=payload_str.encode('utf-8'))
                     req.add_header('Content-Type', 'application/json')
@@ -149,12 +176,15 @@ def process_queue():
                         if response.status in [200, 201, 204]:
                             conn.execute("DELETE FROM webhook_queue WHERE id = ?", (row_id,))
                 except urllib.error.HTTPError as he:
-                    if he.code in [400, 401, 403, 422]:
+                    # Only discard malformed payloads (400/422). Keep 401/403 so the user can fix the token!
+                    if he.code in [400, 422]:
                         log(f"Permanent HTTP {he.code} error on webhook ID {row_id}. Discarding from queue: {he}", xbmc.LOGERROR)
                         conn.execute("DELETE FROM webhook_queue WHERE id = ?", (row_id,))
                     else:
                         attempts += 1
                         conn.execute("UPDATE webhook_queue SET attempts = ?, last_error = ? WHERE id = ?", (attempts, str(he), row_id))
+                        if he.code in [401, 403]:
+                            log(f"Auth error HTTP {he.code} processing queue. Keeping items until token is fixed.", xbmc.LOGWARNING)
                         break
                 except Exception as e:
                     attempts += 1
@@ -216,10 +246,18 @@ class PlayerMonitor(xbmc.Player):
         return 1
 
     def _handle_playback_start(self):
+        new_file = None
         try:
-            self.playing_file = self.getPlayingFile()
+            new_file = self.getPlayingFile()
         except Exception:
             pass
+
+        # If Kodi switched directly to the next episode/item without calling onPlayBackStopped,
+        # reset cached metadata so we never scrobble the previous item twice.
+        if new_file and self.playing_file and new_file != self.playing_file:
+            self.reset()
+        if new_file:
+            self.playing_file = new_file
 
         try:
             t = self.getTotalTime()
@@ -331,16 +369,21 @@ class PlayerMonitor(xbmc.Player):
         log(f"Playback stopped. Start: {start_percent:.1f}%, End: {percent_watched:.1f}% (Threshold: {threshold}%)", xbmc.LOGDEBUG)
 
         if percent_watched >= threshold and start_percent < threshold:
-            # Dispatch webhook asynchronously in background thread to avoid blocking Kodi playback thread
+            # Copy total_time BEFORE self.reset() wipes it to 0
             media_info_copy = dict(self.media_info)
             playing_file_copy = self.playing_file
-            threading.Thread(target=self._send_webhook_async, args=(media_info_copy, playing_file_copy), daemon=True).start()
+            total_time_copy = self.total_time
+            threading.Thread(
+                target=self._send_webhook_async,
+                args=(media_info_copy, playing_file_copy, total_time_copy),
+                daemon=True
+            ).start()
         else:
             log("Webhook denied. Does not fulfill watched threshold criteria.", xbmc.LOGDEBUG)
             
         self.reset()
 
-    def _send_webhook_async(self, media_info, playing_file):
+    def _send_webhook_async(self, media_info, playing_file, total_time=0):
         payload = None
         try:
             if playing_file:
@@ -383,8 +426,8 @@ class PlayerMonitor(xbmc.Player):
             if media_info.get('year'):
                 payload["Metadata"]["year"] = media_info.get('year')
             
-            if self.total_time and self.total_time > 0:
-                payload["Metadata"]["duration"] = int(self.total_time)
+            if total_time and total_time > 0:
+                payload["Metadata"]["duration"] = int(total_time)
 
             if media_type == 'episode':
                 payload["Metadata"]["grandparentTitle"] = media_info.get('show_title')
@@ -438,7 +481,7 @@ class SyncPuller:
 
     def _cargar_catalogo_kodi(self):
         """Pre-indexes local Kodi library into O(1) hash maps for high-performance matching."""
-        resp_m = json_rpc("VideoLibrary.GetMovies", {"properties": ["uniqueid", "imdbnumber", "title", "year", "playcount"]})
+        resp_m = json_rpc("VideoLibrary.GetMovies", {"properties": ["uniqueid", "imdbnumber", "title", "year", "playcount", "lastplayed"]})
         self.kodi_movies = resp_m.get("result", {}).get("movies", [])
         self.movies_by_id = {m["movieid"]: m for m in self.kodi_movies}
         self.movies_by_imdb = {}
@@ -579,71 +622,78 @@ class SyncPuller:
         log("Starting initial FULL PUSH SYNC. Building bulk payload...", xbmc.LOGINFO)
         payloads = []
         
-        resp_m = json_rpc("VideoLibrary.GetMovies", {"properties": ["uniqueid", "imdbnumber", "title", "year", "playcount", "lastplayed"]})
-        for m in resp_m.get("result", {}).get("movies", []):
-            if m.get("playcount", 0) > 0:
-                watched_at = ""
-                if m.get("lastplayed"):
-                    try:
-                        local_dt = datetime.datetime.strptime(m["lastplayed"], '%Y-%m-%d %H:%M:%S')
-                        timestamp = time.mktime(local_dt.timetuple())
-                        utc_dt = datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
-                        watched_at = utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
-                    except Exception:
-                        pass
-                
-                payload = {
-                    "event": "media.scrobble",
-                    "Metadata": {
-                        "type": "movie", "title": m.get("title"), "kodi_id": str(m.get("movieid")),
-                        "imdbnumber": m.get("imdbnumber"), "unique_ids": m.get("uniqueid", {})
-                    }
-                }
-                if m.get("year"):
-                    payload["Metadata"]["year"] = m.get("year")
-                if watched_at: payload["Metadata"]["watched_at"] = watched_at
-                payloads.append(payload)
-
-        resp_e = json_rpc("VideoLibrary.GetEpisodes", {"properties": ["uniqueid", "title", "showtitle", "season", "episode", "tvshowid", "playcount", "lastplayed"]})
-        resp_s = json_rpc("VideoLibrary.GetTVShows", {"properties": ["uniqueid", "imdbnumber", "title", "year"]})
-        shows_cache = {s["tvshowid"]: s for s in resp_s.get("result", {}).get("tvshows", [])}
-        
-        for ep in resp_e.get("result", {}).get("episodes", []):
-            if ep.get("playcount", 0) > 0:
-                watched_at = ""
-                if ep.get("lastplayed"):
-                    try:
-                        local_dt = datetime.datetime.strptime(ep["lastplayed"], '%Y-%m-%d %H:%M:%S')
-                        timestamp = time.mktime(local_dt.timetuple())
-                        utc_dt = datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
-                        watched_at = utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
-                    except Exception:
-                        pass
-                
-                tvshowid = ep.get("tvshowid")
-                show_info = shows_cache.get(tvshowid, {})
-                
-                payload = {
-                    "event": "media.scrobble",
-                    "Metadata": {
-                        "type": "episode", "title": ep.get("title"), "kodi_id": str(ep.get("episodeid")),
-                        "unique_ids": ep.get("uniqueid", {}), "grandparentTitle": ep.get("showtitle"),
-                        "parentIndex": str(ep.get("season")), "index": str(ep.get("episode")),
-                        "kodi_show_id": str(tvshowid), "show_unique_ids": show_info.get("uniqueid", {})
-                    }
-                }
-                if watched_at: payload["Metadata"]["watched_at"] = watched_at
-                
-                if not payload["Metadata"]["show_unique_ids"] and show_info.get("imdbnumber"):
-                    f_id = show_info.get("imdbnumber")
-                    if str(f_id).startswith("tt"): payload["Metadata"]["show_unique_ids"]["imdb"] = f_id
-                    else: payload["Metadata"]["show_unique_ids"]["tmdb"] = f_id
+        if ADDON.getSetting('sync_movies') == 'true':
+            resp_m = json_rpc("VideoLibrary.GetMovies", {"properties": ["uniqueid", "imdbnumber", "title", "year", "playcount", "lastplayed", "runtime"]})
+            for m in resp_m.get("result", {}).get("movies", []):
+                if m.get("playcount", 0) > 0:
+                    watched_at = ""
+                    if m.get("lastplayed"):
+                        try:
+                            local_dt = datetime.datetime.strptime(m["lastplayed"], '%Y-%m-%d %H:%M:%S')
+                            timestamp = time.mktime(local_dt.timetuple())
+                            utc_dt = datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
+                            watched_at = utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+                        except Exception:
+                            pass
                     
-                payloads.append(payload)
+                    payload = {
+                        "event": "media.scrobble",
+                        "Metadata": {
+                            "type": "movie", "title": m.get("title"), "kodi_id": str(m.get("movieid")),
+                            "imdbnumber": m.get("imdbnumber"), "unique_ids": m.get("uniqueid", {})
+                        }
+                    }
+                    if m.get("year"):
+                        payload["Metadata"]["year"] = m.get("year")
+                    if m.get("runtime"):
+                        payload["Metadata"]["duration"] = int(m["runtime"])
+                    if watched_at: payload["Metadata"]["watched_at"] = watched_at
+                    payloads.append(payload)
+
+        if ADDON.getSetting('sync_shows') == 'true':
+            resp_e = json_rpc("VideoLibrary.GetEpisodes", {"properties": ["uniqueid", "title", "showtitle", "season", "episode", "tvshowid", "playcount", "lastplayed", "runtime"]})
+            resp_s = json_rpc("VideoLibrary.GetTVShows", {"properties": ["uniqueid", "imdbnumber", "title", "year"]})
+            shows_cache = {s["tvshowid"]: s for s in resp_s.get("result", {}).get("tvshows", [])}
+            
+            for ep in resp_e.get("result", {}).get("episodes", []):
+                if ep.get("playcount", 0) > 0:
+                    watched_at = ""
+                    if ep.get("lastplayed"):
+                        try:
+                            local_dt = datetime.datetime.strptime(ep["lastplayed"], '%Y-%m-%d %H:%M:%S')
+                            timestamp = time.mktime(local_dt.timetuple())
+                            utc_dt = datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
+                            watched_at = utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+                        except Exception:
+                            pass
+                    
+                    tvshowid = ep.get("tvshowid")
+                    show_info = shows_cache.get(tvshowid, {})
+                    show_uids = dict(show_info.get("uniqueid", {}) or {})
+                    if not show_uids and show_info.get("imdbnumber"):
+                        f_id = show_info.get("imdbnumber")
+                        if str(f_id).startswith("tt"): show_uids["imdb"] = f_id
+                        else: show_uids["tmdb"] = f_id
+                    
+                    payload = {
+                        "event": "media.scrobble",
+                        "Metadata": {
+                            "type": "episode", "title": ep.get("title"), "kodi_id": str(ep.get("episodeid")),
+                            "unique_ids": ep.get("uniqueid", {}), "grandparentTitle": ep.get("showtitle"),
+                            "parentIndex": str(ep.get("season")), "index": str(ep.get("episode")),
+                            "kodi_show_id": str(tvshowid), "show_unique_ids": show_uids
+                        }
+                    }
+                    if show_info.get("year"):
+                        payload["Metadata"]["show_year"] = show_info.get("year")
+                    if ep.get("runtime"):
+                        payload["Metadata"]["duration"] = int(ep["runtime"])
+                    if watched_at: payload["Metadata"]["watched_at"] = watched_at
+                    payloads.append(payload)
                 
         if not payloads:
             log("Full Push completed: No local watched media found in Kodi.", xbmc.LOGINFO)
-            return
+            return True
 
         bulk_url = _api_url(host_url, token, "/webhook/kodi/bulk")
         chunk_size = 100
@@ -706,107 +756,129 @@ class SyncPuller:
         confirm_ids = []
         episodes_cache = {}
         
-        for m in data.get("movies", []):
-            m_obj = m.get("movie", {})
-            movieid = self._buscar_pelicula(m_obj.get("ids", {}), m_obj.get("title"), m_obj.get("year"))
-            if movieid:
-                local_movie = self.movies_by_id.get(movieid, {})
-                local_playcount = local_movie.get("playcount", 0)
-                if local_playcount > 0:
-                    confirm_ids.append(m.get("id"))
-                else:
+        sync_movies = ADDON.getSetting('sync_movies') == 'true'
+        sync_shows = ADDON.getSetting('sync_shows') == 'true'
+
+        if sync_movies:
+            for m in data.get("movies", []):
+                m_obj = m.get("movie", {})
+                movieid = self._buscar_pelicula(m_obj.get("ids", {}), m_obj.get("title"), m_obj.get("year"))
+                if movieid:
+                    local_movie = self.movies_by_id.get(movieid, {})
+                    local_playcount = local_movie.get("playcount", 0)
                     watched_at = m.get("watched_at")
-                    details = {
-                        "movieid": movieid,
-                        "playcount": 1,
-                        "resume": {"position": 0.0, "total": 0.0}
-                    }
-                    if watched_at:
-                        details["lastplayed"] = _format_kodi_datetime(watched_at)
-                    resp = json_rpc("VideoLibrary.SetMovieDetails", details)
-                    if resp.get("result") == "OK":
-                        confirm_ids.append(m.get("id"))
-                        local_movie["playcount"] = 1
-                        log(f"Movie marked as watched (Pull): {m_obj.get('title')}")
+                    if local_playcount > 0:
+                        if watched_at:
+                            new_lp = _format_kodi_datetime(watched_at)
+                            if new_lp and new_lp != local_movie.get("lastplayed", ""):
+                                resp = json_rpc("VideoLibrary.SetMovieDetails", {"movieid": movieid, "lastplayed": new_lp})
+                                if resp.get("result") == "OK":
+                                    local_movie["lastplayed"] = new_lp
+                                    log(f"Movie lastplayed updated (Pull): {m_obj.get('title')} -> {new_lp}", xbmc.LOGDEBUG)
+                    else:
+                        details = {
+                            "movieid": movieid,
+                            "playcount": 1,
+                            "resume": {"position": 0.0, "total": 0.0}
+                        }
+                        if watched_at:
+                            details["lastplayed"] = _format_kodi_datetime(watched_at)
+                        resp = json_rpc("VideoLibrary.SetMovieDetails", details)
+                        if resp.get("result") == "OK":
+                            local_movie["playcount"] = 1
+                            if details.get("lastplayed"):
+                                local_movie["lastplayed"] = details["lastplayed"]
+                            log(f"Movie marked as watched (Pull): {m_obj.get('title')}")
                     
-        for s in data.get("shows", []):
-            s_obj = s.get("show", {})
-            titulo = s_obj.get("title")
-            s_year = s_obj.get("year")
-            s_ids = s_obj.get("ids", {})
-            cached_tvshowid = None
-            for season in s.get("seasons", []):
-                s_num = season.get("number")
-                for ep in season.get("episodes", []):
-                    if not cached_tvshowid:
-                        cached_tvshowid = self._buscar_serie(s_ids, titulo, s_year)
-                    if cached_tvshowid:
-                        cache_key = (cached_tvshowid, s_num)
-                        if cache_key not in episodes_cache:
-                            ep_resp = json_rpc("VideoLibrary.GetEpisodes", {
-                                "tvshowid": cached_tvshowid,
-                                "season": s_num,
-                                "properties": ["season", "episode", "playcount"]
-                            })
-                            episodes_cache[cache_key] = ep_resp.get("result", {}).get("episodes", [])
-                        
-                        for kodi_ep in episodes_cache[cache_key]:
-                            if kodi_ep.get("season") == s_num and kodi_ep.get("episode") == ep.get("number"):
-                                if kodi_ep.get("playcount", 0) > 0:
-                                    confirm_ids.append(ep.get("id"))
-                                else:
+        if sync_shows:
+            for s in data.get("shows", []):
+                s_obj = s.get("show", {})
+                titulo = s_obj.get("title")
+                s_year = s_obj.get("year")
+                s_ids = s_obj.get("ids", {})
+                cached_tvshowid = None
+                for season in s.get("seasons", []):
+                    s_num = season.get("number")
+                    for ep in season.get("episodes", []):
+                        if not cached_tvshowid:
+                            cached_tvshowid = self._buscar_serie(s_ids, titulo, s_year)
+                        if cached_tvshowid:
+                            cache_key = (cached_tvshowid, s_num)
+                            if cache_key not in episodes_cache:
+                                ep_resp = json_rpc("VideoLibrary.GetEpisodes", {
+                                    "tvshowid": cached_tvshowid,
+                                    "season": s_num,
+                                    "properties": ["season", "episode", "playcount", "lastplayed"]
+                                })
+                                episodes_cache[cache_key] = ep_resp.get("result", {}).get("episodes", [])
+                            
+                            for kodi_ep in episodes_cache[cache_key]:
+                                if kodi_ep.get("season") == s_num and kodi_ep.get("episode") == ep.get("number"):
                                     watched_at = ep.get("watched_at")
-                                    details = {
-                                        "episodeid": kodi_ep["episodeid"],
-                                        "playcount": 1,
-                                        "resume": {"position": 0.0, "total": 0.0}
-                                    }
-                                    if watched_at:
-                                        details["lastplayed"] = _format_kodi_datetime(watched_at)
-                                    if json_rpc("VideoLibrary.SetEpisodeDetails", details).get("result") == "OK":
-                                        confirm_ids.append(ep.get("id"))
-                                        kodi_ep["playcount"] = 1
-                                        log(f"Episode marked as watched (Pull): {titulo} S{s_num:02d}E{ep.get('number', 0):02d}")
-                                break
+                                    if kodi_ep.get("playcount", 0) > 0:
+                                        if watched_at:
+                                            new_lp = _format_kodi_datetime(watched_at)
+                                            if new_lp and new_lp != kodi_ep.get("lastplayed", ""):
+                                                if json_rpc("VideoLibrary.SetEpisodeDetails", {"episodeid": kodi_ep["episodeid"], "lastplayed": new_lp}).get("result") == "OK":
+                                                    kodi_ep["lastplayed"] = new_lp
+                                                    log(f"Episode lastplayed updated (Pull): {titulo} S{s_num:02d}E{ep.get('number', 0):02d} -> {new_lp}", xbmc.LOGDEBUG)
+                                    else:
+                                        details = {
+                                            "episodeid": kodi_ep["episodeid"],
+                                            "playcount": 1,
+                                            "resume": {"position": 0.0, "total": 0.0}
+                                        }
+                                        if watched_at:
+                                            details["lastplayed"] = _format_kodi_datetime(watched_at)
+                                        if json_rpc("VideoLibrary.SetEpisodeDetails", details).get("result") == "OK":
+                                            kodi_ep["playcount"] = 1
+                                            if details.get("lastplayed"):
+                                                kodi_ep["lastplayed"] = details["lastplayed"]
+                                            log(f"Episode marked as watched (Pull): {titulo} S{s_num:02d}E{ep.get('number', 0):02d}")
+                                    break
 
-        for m in data.get("deleted_movies", []):
-            movieid = self._buscar_pelicula({"tmdb": m.get("tmdb_id")}, m.get("title"), m.get("year"))
-            if movieid:
-                local_movie = self.movies_by_id.get(movieid, {})
-                if local_movie.get("playcount", 0) > 0:
-                    resp = json_rpc("VideoLibrary.SetMovieDetails", {"movieid": movieid, "playcount": 0})
-                    if resp.get("result") == "OK":
-                        local_movie["playcount"] = 0
+        if sync_movies:
+            for m in data.get("deleted_movies", []):
+                movieid = self._buscar_pelicula({"tmdb": m.get("tmdb_id")}, m.get("title"), m.get("year"))
+                if movieid:
+                    local_movie = self.movies_by_id.get(movieid, {})
+                    if local_movie.get("playcount", 0) > 0:
+                        _suppress_unwatch("movie", movieid)
+                        resp = json_rpc("VideoLibrary.SetMovieDetails", {"movieid": movieid, "playcount": 0})
+                        if resp.get("result") == "OK":
+                            local_movie["playcount"] = 0
+                            confirm_ids.append(m.get("id"))
+                            log(f"Movie unmarked as watched (Pull - Deleted): {m.get('title')}")
+                    else:
                         confirm_ids.append(m.get("id"))
-                        log(f"Movie unmarked as watched (Pull - Deleted): {m.get('title')}")
-                else:
-                    confirm_ids.append(m.get("id"))
 
-        for s in data.get("deleted_shows", []):
-            titulo = s.get("show_title")
-            s_num = s.get("season")
-            ep_num = s.get("episode")
-            tvshowid = self._buscar_serie({"tmdb": s.get("show_tmdb_id")}, titulo, s.get("year"))
-            if tvshowid:
-                cache_key = (tvshowid, s_num)
-                if cache_key not in episodes_cache:
-                    ep_resp = json_rpc("VideoLibrary.GetEpisodes", {
-                        "tvshowid": tvshowid,
-                        "season": s_num,
-                        "properties": ["season", "episode", "playcount"]
-                    })
-                    episodes_cache[cache_key] = ep_resp.get("result", {}).get("episodes", [])
-                
-                for kodi_ep in episodes_cache[cache_key]:
-                    if kodi_ep.get("season") == s_num and kodi_ep.get("episode") == ep_num:
-                        if kodi_ep.get("playcount", 0) > 0:
-                            if json_rpc("VideoLibrary.SetEpisodeDetails", {"episodeid": kodi_ep["episodeid"], "playcount": 0}).get("result") == "OK":
-                                kodi_ep["playcount"] = 0
+        if sync_shows:
+            for s in data.get("deleted_shows", []):
+                titulo = s.get("show_title")
+                s_num = s.get("season")
+                ep_num = s.get("episode")
+                tvshowid = self._buscar_serie({"tmdb": s.get("show_tmdb_id")}, titulo, s.get("year"))
+                if tvshowid:
+                    cache_key = (tvshowid, s_num)
+                    if cache_key not in episodes_cache:
+                        ep_resp = json_rpc("VideoLibrary.GetEpisodes", {
+                            "tvshowid": tvshowid,
+                            "season": s_num,
+                            "properties": ["season", "episode", "playcount", "lastplayed"]
+                        })
+                        episodes_cache[cache_key] = ep_resp.get("result", {}).get("episodes", [])
+                    
+                    for kodi_ep in episodes_cache[cache_key]:
+                        if kodi_ep.get("season") == s_num and kodi_ep.get("episode") == ep_num:
+                            if kodi_ep.get("playcount", 0) > 0:
+                                _suppress_unwatch("episode", kodi_ep["episodeid"])
+                                if json_rpc("VideoLibrary.SetEpisodeDetails", {"episodeid": kodi_ep["episodeid"], "playcount": 0}).get("result") == "OK":
+                                    kodi_ep["playcount"] = 0
+                                    confirm_ids.append(s.get("id"))
+                                    log(f"Episode unmarked as watched (Pull - Deleted): {titulo} S{s_num}E{ep_num}")
+                            else:
                                 confirm_ids.append(s.get("id"))
-                                log(f"Episode unmarked as watched (Pull - Deleted): {titulo} S{s_num}E{ep_num}")
-                        else:
-                            confirm_ids.append(s.get("id"))
-                        break
+                            break
 
         if confirm_ids:
             try:
@@ -843,6 +915,11 @@ class SyncPuller:
             log("Synchronization completed but server_time was not returned. Retaining previous timestamp.", xbmc.LOGWARNING)
 
 class SyncPKMonitor(xbmc.Monitor):
+    def onSettingsChanged(self):
+        global ADDON
+        ADDON = xbmcaddon.Addon()
+        log("Addon settings reloaded.", xbmc.LOGDEBUG)
+
     def onNotification(self, sender, method, data):
         if method == "VideoLibrary.OnUpdate":
             try:
@@ -852,23 +929,28 @@ class SyncPKMonitor(xbmc.Monitor):
                 item_id = item.get("id")
                 playcount = data_dict.get("playcount")
                 if playcount == 0 and item_id and item_type in ["movie", "episode"]:
+                    if _is_unwatch_suppressed(item_type, item_id):
+                        log(f"Ignoring self-triggered unwatch notification for {item_type} #{item_id}", xbmc.LOGDEBUG)
+                        return
                     threading.Thread(target=self._handle_unwatch, args=(item_type, item_id), daemon=True).start()
             except Exception as e:
                 log(f"Error handling OnUpdate notification: {e}", xbmc.LOGDEBUG)
 
     def _handle_unwatch(self, item_type, item_id):
+        payload = None
         try:
-            base_url = ADDON.getSetting('server_url')
-            if not base_url or "/webhook/kodi" not in base_url:
+            if item_type == "movie" and ADDON.getSetting('sync_movies') != 'true':
                 return
-            host_url, token = _split_server_url(base_url)
-            unwatch_url = _api_url(host_url, token, "/webhook/kodi/unwatch")
+            if item_type == "episode" and ADDON.getSetting('sync_shows') != 'true':
+                return
+
             meta = {}
             if item_type == "movie":
                 res = json_rpc("VideoLibrary.GetMovieDetails", {"movieid": item_id, "properties": ["uniqueid", "imdbnumber", "title", "year"]})
                 details = res.get("result", {}).get("moviedetails", {})
                 meta = {
                     "type": "movie",
+                    "kodi_id": str(item_id),
                     "title": details.get("title"),
                     "year": details.get("year"),
                     "imdbnumber": details.get("imdbnumber"),
@@ -882,23 +964,41 @@ class SyncPKMonitor(xbmc.Monitor):
                 if tvshowid != -1:
                     s_res = json_rpc("VideoLibrary.GetTVShowDetails", {"tvshowid": tvshowid, "properties": ["uniqueid", "imdbnumber", "title", "year"]})
                     show_details = s_res.get("result", {}).get("tvshowdetails", {})
+                show_uids = dict(show_details.get("uniqueid", {}) or {})
+                if not show_uids and show_details.get("imdbnumber"):
+                    f_id = str(show_details.get("imdbnumber"))
+                    if f_id.startswith("tt"): show_uids["imdb"] = f_id
+                    else: show_uids["tmdb"] = f_id
                 meta = {
                     "type": "episode",
+                    "kodi_id": str(item_id),
+                    "kodi_show_id": str(tvshowid),
                     "title": details.get("title"),
+                    "parentIndex": details.get("season"),
+                    "index": details.get("episode"),
                     "season": details.get("season"),
                     "episode": details.get("episode"),
                     "grandparentTitle": show_details.get("title"),
                     "show_year": show_details.get("year"),
                     "unique_ids": details.get("uniqueid", {}),
-                    "show_unique_ids": show_details.get("uniqueid", {})
+                    "show_unique_ids": show_uids
                 }
+
             payload = {"event": "media.unscrobble", "Metadata": meta}
+            base_url = ADDON.getSetting('server_url')
+            if not base_url or "/webhook/kodi" not in base_url:
+                enqueue_webhook(payload, endpoint="/webhook/kodi/unwatch")
+                return
+            host_url, token = _split_server_url(base_url)
+            unwatch_url = _api_url(host_url, token, "/webhook/kodi/unwatch")
             req = urllib.request.Request(unwatch_url, data=json.dumps(payload).encode('utf-8'))
             req.add_header('Content-Type', 'application/json')
             with urllib.request.urlopen(req, timeout=10) as response:
                 log(f"Unscrobble webhook sent for {item_type} #{item_id}: {response.status}", xbmc.LOGINFO)
         except Exception as e:
-            log(f"Error sending unwatch webhook: {e}", xbmc.LOGERROR)
+            log(f"Error sending unwatch webhook: {e}. Enqueuing locally...", xbmc.LOGERROR)
+            if payload:
+                enqueue_webhook(payload, endpoint="/webhook/kodi/unwatch")
 
 if __name__ == '__main__':
     log("SyncPK service started")

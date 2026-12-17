@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import ctypes
 import datetime
 import difflib
@@ -8,37 +7,33 @@ import hmac
 import httpx
 import json
 import logging
+import math
 import os
 import queue
-import random, math
+import random
 import re
 import requests
-import requests, time
 import secrets
 import shutil
-import sqlite3
 import socket
+import sqlite3
 import string
-import subprocess
 import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 from fastapi import FastAPI, Request, Query, Depends, HTTPException, Header, Cookie, WebSocket, WebSocketDisconnect, BackgroundTasks
-from fastapi import HTTPException
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
-from fastapi.responses import HTMLResponse, FileResponse
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from collections import defaultdict
-from collections import deque
-from contextlib import closing
+from collections import defaultdict, deque
 from logging.handlers import RotatingFileHandler
 from pydantic import BaseModel
 from typing import Optional, List, Any
+
+from matching import find_existing_rows, classify_watch, normalize_kodi_ids
 
 #v8
 
@@ -132,19 +127,28 @@ def sanitize_log(msg: Any) -> str:
         return ""
     s = str(msg)
     try:
-        p_tok = globals().get("PLEX_TOKEN")
-        if p_tok:
-            s = s.replace(p_tok, "***")
-        tmdb_k = globals().get("TMDB_API_KEY")
-        if tmdb_k:
-            s = s.replace(tmdb_k, "***")
+        for secret_name in ("PLEX_TOKEN", "TMDB_API_KEY", "OMDB_API_KEY", "MDBLIST_API_KEY"):
+            secret_val = globals().get(secret_name)
+            if secret_val:
+                s = s.replace(secret_val, "***")
     except Exception:
         pass
     s = re.sub(r'X-Plex-Token=[a-zA-Z0-9_-]+', 'X-Plex-Token=***', s, flags=re.IGNORECASE)
-    s = re.sub(r'api_key=[a-zA-Z0-9_-]+', 'api_key=***', s, flags=re.IGNORECASE)
+    s = re.sub(r'api_?key=[a-zA-Z0-9_-]+', 'apikey=***', s, flags=re.IGNORECASE)
     s = re.sub(r'(WEB_HASH[=:][\s]*)[^\s&"\']+', r'\1[REDACTED]', s, flags=re.IGNORECASE)
     s = re.sub(r'(WEB_PASSWORD[=:][\s]*)[^\s&"\']+', r'\1[REDACTED]', s, flags=re.IGNORECASE)
     return s
+
+class _SanitizingLogFilter(logging.Filter):
+    def filter(self, record):
+        record.msg = sanitize_log(record.getMessage())
+        record.args = ()
+        return True
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_SanitizingLogFilter())
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 class DualLogger(object):
     def __init__(self, is_stderr=False):
@@ -265,7 +269,6 @@ async def setup_guard(request, call_next):
 
 # --- CUSTOM ACCESS LOG MIDDLEWARE ---
 
-logging.basicConfig(level=logging.INFO, format='\x1b[32m%(levelname)s\x1b[0m:     %(message)s')
 access_logger = logging.getLogger("syncpk.access")
 
 @app.middleware("http")
@@ -281,9 +284,7 @@ async def access_log_middleware(request, call_next):
     process_time = (time.time() - start_time) * 1000
     client_ip = request.client.host if request.client else "127.0.0.1"
     
-    # Colored format like Uvicorn
-    color = "\x1b[32m" if response.status_code < 400 else "\x1b[31m"
-    access_logger.info(f'{client_ip} - "\x1b[1m{request.method} {path} HTTP/1.1\x1b[0m" {color}{response.status_code}\x1b[0m ({process_time:.2f}ms)')
+    access_logger.info(f'{client_ip} - "{request.method} {path} HTTP/1.1" {response.status_code} ({process_time:.2f}ms)')
     
     return response
 
@@ -309,7 +310,7 @@ def reload_settings():
     Call this any time the .env is written (setup wizard, save config, restore)."""
     global PLEX_URL, PLEX_TOKEN, TMDB_API_KEY, OMDB_API_KEY, MDBLIST_API_KEY, SALT, WEB_SALT, WEB_HASH, \
            API_HASH, HAS_PLEX_PASS, PLEX_CLIENT_ID, FANART_MASK_OPACITY, \
-           DELETED_HISTORY_RETENTION_DAYS, plex_headers
+           DELETED_HISTORY_RETENTION_DAYS, TRUST_PROXY, _my_plex_account_id, plex_headers
     # Re-parse .env into os.environ first
     if os.path.exists(ENV_PATH):
         with open(ENV_PATH, "r", encoding="utf-8") as _f:
@@ -333,21 +334,31 @@ def reload_settings():
     FANART_MASK_OPACITY = os.getenv("FANART_MASK_OPACITY", "0.3")
     DELETED_HISTORY_RETENTION_DAYS = int(os.getenv("DELETED_HISTORY_RETENTION_DAYS", "1095"))
     plex_headers       = {"Accept": "application/json", "X-Plex-Token": PLEX_TOKEN}
+    TRUST_PROXY        = os.getenv("TRUST_PROXY", "false").lower() == "true"
+    _my_plex_account_id = None  # Force re-detection if Plex URL/Token changed
 
-def sanitize_log(msg: Any) -> str:
-    if not msg:
-        return ""
-    s = str(msg)
-    if PLEX_TOKEN:
-        s = s.replace(PLEX_TOKEN, "***")
-    if TMDB_API_KEY:
-        s = s.replace(TMDB_API_KEY, "***")
-    s = re.sub(r'X-Plex-Token=[a-zA-Z0-9_-]+', 'X-Plex-Token=***', s, flags=re.IGNORECASE)
-    s = re.sub(r'api_key=[a-zA-Z0-9_-]+', 'api_key=***', s, flags=re.IGNORECASE)
-    return s
+# Session auth for the Web Dashboard (the cookie holds an HMAC, never a password hash)
+def _load_or_create_session_secret() -> str:
+    path = os.path.join(DATA_DIR, ".session_secret")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+            if len(val) >= 32:
+                return val
+    except Exception:
+        pass
+    val = secrets.token_hex(32)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(val)
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    except Exception as e:
+        print(f"⚠️ Could not persist session secret: {e}")
+    return val
 
-# Ephemeral RAM session auth for Web Dashboard (no persistent hash in cookie)
-SESSION_SECRET = secrets.token_hex(16)
+SESSION_SECRET = _load_or_create_session_secret()
 
 def make_session_cookie() -> str:
     return hmac.new(SESSION_SECRET.encode(), b"syncpk_dashboard_auth", hashlib.sha256).hexdigest()
@@ -356,6 +367,14 @@ def is_valid_session(cookie_val: Optional[str]) -> bool:
     if not cookie_val or not isinstance(cookie_val, str):
         return False
     return hmac.compare_digest(cookie_val, make_session_cookie())
+
+_basic_failures = []
+
+def _check_basic_rate_limit():
+    now = time.time()
+    _basic_failures[:] = [t for t in _basic_failures if now - t < 300]
+    if len(_basic_failures) >= 20:
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 5 minutes.")
 
 def verify_api_key(
     authorization: str = Header(None),
@@ -378,6 +397,7 @@ def verify_api_key(
     
     # If header authentication is provided, verify against API_HASH or WEB_HASH (scrypt / SHA-256)
     if token:
+        _check_basic_rate_limit()
         if API_HASH:
             token_sha = hashlib.sha256((token + SALT).encode()).hexdigest()
             if hmac.compare_digest(token_sha, API_HASH):
@@ -393,6 +413,8 @@ def verify_api_key(
         if hmac.compare_digest(token_hash, WEB_HASH):
             return True
             
+    if token:
+        _basic_failures.append(time.time())
     raise HTTPException(status_code=401, detail="Missing or invalid authentication")
 
 def verify_webhook_token(token: Optional[str] = Query(None)):
@@ -476,6 +498,11 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_deleted_acks_client
         ON deleted_history_acks(client_id, deleted_history_id)
     """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_imdb ON watch_history(imdb_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_tvdb ON watch_history(tvdb_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_show_tmdb ON watch_history(show_tmdb_id, season, episode)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_show_title ON watch_history(show_title, season, episode)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_kodi_id ON watch_history(kodi_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_tmdb ON watch_history(tmdb_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_plex_guid ON watch_history(plex_guid)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_watch_history_watched_at ON watch_history(watched_at)")
@@ -542,7 +569,7 @@ def _get_tmdb_size(desired_px, valid_sizes):
         try:
             px = int(size[1:])
             if px >= desired_px: return size
-        except: pass
+        except Exception: pass
     return 'original'
 
 def _get_artwork_sizes(poster_pref, fanart_pref, is_episode):
@@ -873,7 +900,7 @@ async def execute_full_rescan(sync_lang, tmdb_key, poster_pref, fanart_pref, is_
         try:
             err_msg = json.dumps({"type": "import_done", "total": total, "error": True})
             await manager.broadcast(err_msg)
-        except: pass
+        except Exception: pass
 
 async def bulk_download_tmdb_images():
     print("Starting bulk TMDB image download (full rescan logic)...")
@@ -901,6 +928,83 @@ def extract_ids(guid_array):
         elif gid.startswith("tmdb://"): tmdb_id = gid.split("://")[1]
         elif gid.startswith("tvdb://"): tvdb_id = gid.split("://")[1]
     return imdb_id, tmdb_id, tvdb_id
+
+_kodi_plex_surgery_queue = queue.Queue()
+_kodi_plex_surgery_started = False
+_kodi_plex_surgery_lock = threading.Lock()
+
+def _kodi_plex_surgery_worker():
+    """Processes historical Kodi->Plex watches sequentially in the background:
+    1) Plex Cloud scrobble + GraphQL updateActivity with the exact watched_at date
+       (via perform_plex_surgery).
+    2) Local Plex /:/scrobble so the local library shows the watched state immediately."""
+    while True:
+        job = _kodi_plex_surgery_queue.get()
+        try:
+            title = job.get("title") or ""
+            watched_at = job.get("watched_at")
+            plex_guid = job.get("plex_guid")
+            plex_rating_key = job.get("plex_rating_key")
+            is_rewatch = job.get("is_rewatch", False)
+
+            if plex_guid and watched_at:
+                # For a re-watch, force a new Cloud scrobble so perform_plex_surgery
+                # does NOT overwrite the date of a previous viewing.
+                if is_rewatch:
+                    metadata_id = plex_guid.split("/")[-1]
+                    cloud_headers = {
+                        "Accept": "application/json", "Content-Type": "application/json",
+                        "x-plex-client-identifier": PLEX_CLIENT_ID, "x-plex-token": PLEX_TOKEN
+                    }
+                    try:
+                        sc_url = f"https://metadata.provider.plex.tv/actions/scrobble?key={metadata_id}&identifier=tv.plex.provider.metadata"
+                        requests.get(sc_url, headers=cloud_headers, timeout=10)
+                        time.sleep(3)
+                    except Exception as e:
+                        print(f"⚠️ [Kodi→Plex Surgery] Error creando nuevo scrobble Cloud para '{title}': {sanitize_log(str(e))}")
+                    ref_item = {"plex_guid": plex_guid, "title": title,
+                                "watched_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                else:
+                    ref_item = {"plex_guid": plex_guid, "title": title, "watched_at": watched_at}
+
+                ok = perform_plex_surgery(ref_item, watched_at)
+                if not ok:
+                    print(f"⚠️ [Kodi→Plex Surgery] No se pudo fijar la fecha {watched_at} en Plex Cloud para '{title}'")
+
+            if plex_rating_key:
+                try:
+                    r_sc = requests.get(
+                        f"{PLEX_URL}/:/scrobble?identifier=com.plexapp.plugins.library&key={plex_rating_key}",
+                        headers=plex_headers, timeout=5
+                    )
+                    if r_sc.status_code == 200:
+                        print(f"✅ [Kodi→Plex] Marcado local tras cirugía ({watched_at}): '{title}'")
+                    else:
+                        print(f"⚠️ [Kodi→Plex] Plex local respondió HTTP {r_sc.status_code} para '{title}'")
+                except Exception as e:
+                    print(f"⚠️ [Kodi→Plex] Scrobble local fallido para '{title}': {sanitize_log(str(e))}")
+
+            # Small delay to avoid Plex Cloud GraphQL rate-limiting (same as _update_in_background)
+            time.sleep(0.75)
+        except Exception as e:
+            print(f"❌ [Kodi→Plex Surgery] Error inesperado: {sanitize_log(str(e))}")
+        finally:
+            _kodi_plex_surgery_queue.task_done()
+
+def _enqueue_kodi_plex_surgery(title, watched_at, plex_guid, plex_rating_key, is_rewatch=False):
+    global _kodi_plex_surgery_started
+    with _kodi_plex_surgery_lock:
+        if not _kodi_plex_surgery_started:
+            t = threading.Thread(target=_kodi_plex_surgery_worker, daemon=True)
+            t.start()
+            _kodi_plex_surgery_started = True
+    _kodi_plex_surgery_queue.put({
+        "title": title,
+        "watched_at": watched_at,
+        "plex_guid": plex_guid,
+        "plex_rating_key": plex_rating_key,
+        "is_rewatch": is_rewatch,
+    })
 
 def get_show_ids_from_plex(grandparent_key):
     url = f"{PLEX_URL}{grandparent_key}"
@@ -983,98 +1087,53 @@ def process_plex_payload(payload, cursor, is_bulk=False):
         elif grandparent_key:
             show_imdb_id, show_tmdb_id, show_tvdb_id = get_show_ids_from_plex(grandparent_key)
 
-    if is_live_event:
-        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-        if media_type == "episode" and tmdb_id:
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='episode' AND tmdb_id=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (tmdb_id, today))
-        elif media_type == "episode":
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='episode' AND show_title=? AND season=? AND episode=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (show_title, season, episode, today))
-        elif tmdb_id:
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='movie' AND tmdb_id=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (tmdb_id, today))
-        else:
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='movie' AND title=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (title, today))
-            
-        if cursor.fetchone():
-            print(f"🔁 Ignorando duplicado del mismo día (Plex): '{title}'")
-            return False
+    rows = find_existing_rows(
+        cursor, media_type,
+        tmdb_id=tmdb_id, imdb_id=imdb_id, tvdb_id=tvdb_id,
+        show_tmdb_id=show_tmdb_id, show_imdb_id=show_imdb_id, show_tvdb_id=show_tvdb_id,
+        show_title=show_title, season=season, episode=episode, title=title, year=year,
+    )
+    decision, existing_id = classify_watch(rows, watched_at, is_bulk)
 
-    existing_id = None
+    if decision == "update" and is_live_event:
+        print(f"🔁 Ignorando duplicado del mismo día (Plex): '{title}'")
+        return False
+
+    prefix = "Bulk Import" if is_bulk else "Plex PUSH"
     if media_type == "episode":
-        if tmdb_id:
-            cursor.execute("SELECT id, watched_at FROM watch_history WHERE media_type='episode' AND tmdb_id=?", (tmdb_id,))
-        else:
-            cursor.execute("SELECT id, watched_at FROM watch_history WHERE media_type='episode' AND show_title=? AND season=? AND episode=?", (show_title, season, episode))
+        label = f"Serie '{show_title}' T{season}E{episode} - {title}"
     else:
-        if tmdb_id:
-            cursor.execute("SELECT id, watched_at FROM watch_history WHERE media_type='movie' AND tmdb_id=?", (tmdb_id,))
-        else:
-            cursor.execute("SELECT id, watched_at FROM watch_history WHERE media_type='movie' AND title=?", (title,))
-            
-    row = cursor.fetchone()
-    is_rewatch = False
-    if row and not is_bulk:
-        existing_watched_at = row[1]
-        if existing_watched_at and watched_at and existing_watched_at[:10] != watched_at[:10]:
-            is_rewatch = True
+        label = f"Película '{title}'"
 
-    if row and not is_rewatch and not is_live_event:
-        existing_id = row[0]
+    if decision == "update":
         cursor.execute("""
             UPDATE watch_history SET
-                plex_guid=?, plex_show_guid=?, duration=?,
-                year=COALESCE(?, year), show_year=COALESCE(?, show_year)
+                plex_guid=COALESCE(?, plex_guid), plex_show_guid=COALESCE(?, plex_show_guid),
+                duration=COALESCE(NULLIF(?, 0), duration),
+                year=COALESCE(?, year), show_year=COALESCE(?, show_year),
+                imdb_id=COALESCE(imdb_id, ?), tmdb_id=COALESCE(tmdb_id, ?), tvdb_id=COALESCE(tvdb_id, ?),
+                show_imdb_id=COALESCE(show_imdb_id, ?), show_tmdb_id=COALESCE(show_tmdb_id, ?),
+                show_tvdb_id=COALESCE(show_tvdb_id, ?)
             WHERE id=?
-        """, (plex_guid, plex_show_guid, duration, year, show_year, existing_id))
-        action = "Bulk Update (Solo IDs)"
-        
-        if media_type == "episode":
-            prefix = "Bulk Import" if is_bulk else "Plex PUSH"
-            print(f"🔄 {prefix} ({action}) [{watched_at}]: Serie '{show_title}' T{season}E{episode} - {title}")
-        else:
-            prefix = "Bulk Import" if is_bulk else "Plex PUSH"
-            print(f"🔄 {prefix} ({action}) [{watched_at}]: Película '{title}'")
+        """, (plex_guid, plex_show_guid, duration, year, show_year,
+              imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id, existing_id))
+        print(f"🔄 {prefix} (Update IDs) [{watched_at}]: {label}")
     else:
-        if is_rewatch or (row and is_live_event):
-            action = "Live Update (Re-visionado - NEW ROW)"
-        else:
-            action = "Nuevo Registro"
-            
+        action = "Re-visionado - NEW ROW" if rows else "Nuevo Registro"
         cursor.execute("""
             INSERT INTO watch_history (
-                media_type, title, show_title, season, episode, 
-                plex_guid, plex_show_guid, 
-                imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id, 
+                media_type, title, show_title, season, episode,
+                plex_guid, plex_show_guid,
+                imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id,
                 watched_at, origin, created_at, duration, year, show_year
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            media_type, title, show_title, season, episode, 
+            media_type, title, show_title, season, episode,
             plex_guid, plex_show_guid,
             imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id,
             watched_at, 'plex', now_utc, duration, year, show_year
         ))
-        
-        if media_type == "episode":
-            prefix = "Bulk Import" if is_bulk else "Plex PUSH"
-            print(f"✅ {prefix} ({action}) [{watched_at}]: Serie '{show_title}' T{season}E{episode} - {title}")
-        else:
-            prefix = "Bulk Import" if is_bulk else "Plex PUSH"
-            print(f"✅ {prefix} ({action}) [{watched_at}]: Película '{title}'")
+        print(f"✅ {prefix} ({action}) [{watched_at}]: {label}")
             
     cursor.connection.commit()
             
@@ -1163,11 +1222,14 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
     kodi_id = metadata.get("kodi_id")
     
     watched_at_payload = metadata.get("watched_at")
-    is_live_event = not watched_at_payload and not is_bulk
-    
+    # Kodi ALWAYS sends watched_at on live events (service.py:380), so "live" means simply "not bulk".
+    is_live_event = not is_bulk
+
     watched_at = watched_at_payload
     if not watched_at:
         watched_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if is_bulk:
+            print(f"⚠️ [Kodi] '{title}' no trae fecha de visionado (lastplayed vacío). Se usa la fecha de hoy.")
         
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     
@@ -1175,15 +1237,7 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
     year = metadata.get("year")
     show_year = metadata.get("show_year") or metadata.get("year")
     
-    unique_ids = metadata.get("unique_ids", {})
-    imdb_id = unique_ids.get("imdb") or metadata.get("imdbnumber")
-    tmdb_id = unique_ids.get("tmdb")
-    tvdb_id = unique_ids.get("tvdb")
-    
-    if imdb_id and not tmdb_id and not tvdb_id and not imdb_id.startswith("tt"): 
-        print(f"⚠️ [Kodi] imdbnumber '{imdb_id}' sin prefijo 'tt', asumiendo TMDB ID. Verificar configuración Kodi.")
-        tmdb_id = imdb_id
-        imdb_id = None
+    imdb_id, tmdb_id, tvdb_id = normalize_kodi_ids(metadata.get("unique_ids"), metadata.get("imdbnumber"))
     
     show_title = season = episode = kodi_show_id = None
     show_imdb_id = show_tmdb_id = show_tvdb_id = None
@@ -1194,25 +1248,24 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
         episode = metadata.get("index")
         kodi_show_id = metadata.get("kodi_show_id")
         
-        show_unique_ids = metadata.get("show_unique_ids", {})
-        show_imdb_id = show_unique_ids.get("imdb")
-        show_tmdb_id = show_unique_ids.get("tmdb")
-        show_tvdb_id = show_unique_ids.get("tvdb")
+        show_imdb_id, show_tmdb_id, show_tvdb_id = normalize_kodi_ids(metadata.get("show_unique_ids"))
 
     plex_guid = None
     plex_rating_key = None
+    plex_already_watched = False
     
     plex_movies, plex_shows = get_plex_items_map()
     
     if media_type == "movie":
-        matched = match_movie({"movie": {"title": title}}, plex_movies, tmdb_id, year=year)
+        matched = match_movie({"movie": {"title": title}}, plex_movies, tmdb_id, year=year, imdb_id=imdb_id, tvdb_id=tvdb_id)
         if matched:
             plex_guid = matched.get("guid")
             plex_rating_key = matched.get("ratingKey")
+            plex_already_watched = (matched.get("viewCount") or 0) > 0
     elif media_type == "episode":
         s_season = int(season) if season is not None else None
         s_episode = int(episode) if episode is not None else None
-        show_key = match_show({"show": {"title": show_title}}, plex_shows, show_tmdb_id, year=show_year)
+        show_key = match_show({"show": {"title": show_title}}, plex_shows, show_tmdb_id, year=show_year, show_imdb_id=show_imdb_id, show_tvdb_id=show_tvdb_id)
         if show_key:
             try:
                 r_eps = requests.get(f"{PLEX_URL}/library/metadata/{show_key}/allLeaves", headers=plex_headers, timeout=10)
@@ -1221,6 +1274,7 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
                         if ep.get("parentIndex") == s_season and ep.get("index") == s_episode:
                             plex_guid = ep.get("guid")
                             plex_rating_key = ep.get("ratingKey")
+                            plex_already_watched = (ep.get("viewCount") or 0) > 0
                             break
             except Exception as e:
                 pass
@@ -1228,88 +1282,53 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
     if plex_guid is None:
         print(f"⚠️ [Kodi] No encontrado en Plex local: '{title}'. Guardando sin plex_guid.")
 
-    if is_live_event:
-        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-        if media_type == "episode" and tmdb_id:
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='episode' AND tmdb_id=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (tmdb_id, today))
-        elif media_type == "episode":
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='episode' AND show_title=? AND season=? AND episode=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (show_title, season, episode, today))
-        elif tmdb_id:
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='movie' AND tmdb_id=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (tmdb_id, today))
-        else:
-            cursor.execute("""
-                SELECT id FROM watch_history
-                WHERE media_type='movie' AND title=?
-                AND substr(watched_at, 1, 10) = ?
-            """, (title, today))
-            
-        if cursor.fetchone():
-            print(f"🔁 Ignorando duplicado del mismo día: '{title}'")
-            return False
+    rows = find_existing_rows(
+        cursor, media_type,
+        tmdb_id=tmdb_id, imdb_id=imdb_id, tvdb_id=tvdb_id,
+        show_tmdb_id=show_tmdb_id, show_imdb_id=show_imdb_id, show_tvdb_id=show_tvdb_id,
+        show_title=show_title, season=season, episode=episode, title=title, year=year,
+    )
+    decision, existing_id = classify_watch(rows, watched_at, is_bulk)
 
-    existing_id = None
+    if decision == "update" and is_live_event:
+        print(f"🔁 Ignorando duplicado del mismo día: '{title}'")
+        return False
+
     if media_type == "episode":
-        if tmdb_id:
-            cursor.execute("SELECT id FROM watch_history WHERE media_type='episode' AND tmdb_id=?", (tmdb_id,))
-        else:
-            cursor.execute("SELECT id FROM watch_history WHERE media_type='episode' AND show_title=? AND season=? AND episode=?", (show_title, season, episode))
+        label = f"Serie '{show_title}' T{season}E{episode} - {title}"
     else:
-        if tmdb_id:
-            cursor.execute("SELECT id FROM watch_history WHERE media_type='movie' AND tmdb_id=?", (tmdb_id,))
-        else:
-            cursor.execute("SELECT id FROM watch_history WHERE media_type='movie' AND title=?", (title,))
-            
-    row = cursor.fetchone()
-    if row and not is_live_event:
-        existing_id = row[0]
+        label = f"Película '{title}'"
+
+    if decision == "update":
         cursor.execute("""
             UPDATE watch_history SET
-                kodi_id=?, kodi_show_id=?, duration=COALESCE(NULLIF(?, 0), duration),
-                year=COALESCE(?, year), show_year=COALESCE(?, show_year)
+                kodi_id=?, kodi_show_id=COALESCE(?, kodi_show_id),
+                plex_guid=COALESCE(plex_guid, ?),
+                duration=COALESCE(NULLIF(?, 0), duration),
+                year=COALESCE(?, year), show_year=COALESCE(?, show_year),
+                imdb_id=COALESCE(imdb_id, ?), tmdb_id=COALESCE(tmdb_id, ?), tvdb_id=COALESCE(tvdb_id, ?),
+                show_imdb_id=COALESCE(show_imdb_id, ?), show_tmdb_id=COALESCE(show_tmdb_id, ?),
+                show_tvdb_id=COALESCE(show_tvdb_id, ?)
             WHERE id=?
-        """, (kodi_id, kodi_show_id, duration, year, show_year, existing_id))
-        action = "Bulk Update (Solo IDs)"
-        
-        if media_type == "episode":
-            print(f"🔄 Kodi PUSH ({action}): Serie '{show_title}' T{season}E{episode} - {title}")
-        else:
-            print(f"🔄 Kodi PUSH ({action}): Película '{title}'")
+        """, (kodi_id, kodi_show_id, plex_guid, duration, year, show_year,
+              imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id, existing_id))
+        print(f"🔄 Kodi PUSH (Update IDs): {label}")
     else:
-        if row and is_live_event:
-            action = "Live Update (Re-visionado - NEW ROW)"
-        else:
-            action = "Nuevo Registro"
-            
+        action = "Re-visionado - NEW ROW" if rows else "Nuevo Registro"
         cursor.execute("""
             INSERT INTO watch_history (
-                media_type, title, show_title, season, episode, 
-                kodi_id, kodi_show_id, 
-                imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id, 
+                media_type, title, show_title, season, episode,
+                kodi_id, kodi_show_id,
+                imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id,
                 watched_at, origin, created_at, duration, year, show_year, plex_guid
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            media_type, title, show_title, season, episode, 
+            media_type, title, show_title, season, episode,
             kodi_id, kodi_show_id,
             imdb_id, tmdb_id, tvdb_id, show_imdb_id, show_tmdb_id, show_tvdb_id,
             watched_at, 'kodi', now_utc, duration, year, show_year, plex_guid
         ))
-        
-        if media_type == "episode":
-            print(f"✅ Kodi PUSH ({action}): Serie '{show_title}' T{season}E{episode} - {title}")
-        else:
-            print(f"✅ Kodi PUSH (Nuevo): Película '{title}'")
+        print(f"✅ Kodi PUSH ({action}): {label}")
             
     cursor.connection.commit()
             
@@ -1342,16 +1361,31 @@ def process_kodi_payload(payload, cursor, is_bulk=False):
         except Exception as e:
             print(f"Error asignando carátulas Kodi: {e}")
             
-    # Direct scrobble - ratingKey already resolved, no separate thread needed
-    if plex_rating_key and not existing_id:
-        try:
-            requests.get(
-                f"{PLEX_URL}/:/scrobble?identifier=com.plexapp.plugins.library&key={plex_rating_key}",
-                headers=plex_headers, timeout=5
-            )
-            print(f"✅ [Kodi→Plex] Marcado como visto: '{title}'")
-        except Exception as e:
-            print(f"⚠️ [Kodi→Plex] Scrobble fallido para '{title}': {e}")
+    # Sync to Plex only when a NEW row was inserted (first watch or live re-watch),
+    # and never re-scrobble in a bulk import if Plex already has it marked as watched.
+    if decision == "insert" and (plex_rating_key or plex_guid) and not (is_bulk and plex_already_watched):
+        today_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        is_historical = bool(watched_at) and str(watched_at)[:10] != today_utc
+        is_rewatch = bool(rows)
+
+        if is_historical and plex_guid:
+            # Historical date (bulk initial sync or offline Kodi queue):
+            # Queue Plex Cloud date surgery + local scrobble in background so Kodi doesn't time out.
+            _enqueue_kodi_plex_surgery(title, watched_at, plex_guid, plex_rating_key, is_rewatch=is_rewatch)
+            print(f"🕒 [Kodi→Plex] Encolada cirugía de fecha ({watched_at}) para '{title}'")
+        elif plex_rating_key:
+            # Watched today (live playback): Plex's "now" IS the exact date, so fast local scrobble suffices.
+            try:
+                r_sc = requests.get(
+                    f"{PLEX_URL}/:/scrobble?identifier=com.plexapp.plugins.library&key={plex_rating_key}",
+                    headers=plex_headers, timeout=5
+                )
+                if r_sc.status_code == 200:
+                    print(f"✅ [Kodi→Plex] Marcado como visto: '{title}'")
+                else:
+                    print(f"⚠️ [Kodi→Plex] Plex respondió HTTP {r_sc.status_code} para '{title}'")
+            except Exception as e:
+                print(f"⚠️ [Kodi→Plex] Scrobble fallido para '{title}': {sanitize_log(str(e))}")
             
     return True
 
@@ -1368,14 +1402,17 @@ async def kodi_unwatch_webhook(request: Request):
 
     meta = payload.get("Metadata", {})
     media_type = meta.get("type")
+    if media_type not in ("movie", "episode"):
+        return {"status": "ignored", "reason": "unsupported_type"}
     title = meta.get("title")
     kodi_id = meta.get("kodi_id")
-    unique_ids = meta.get("unique_ids", {})
-    tmdb_id = unique_ids.get("tmdb")
-    
+    imdb_id, tmdb_id, tvdb_id = normalize_kodi_ids(meta.get("unique_ids"), meta.get("imdbnumber"))
+    show_imdb_id, show_tmdb_id, show_tvdb_id = normalize_kodi_ids(meta.get("show_unique_ids"))
+    year = meta.get("year")
+
     show_title = meta.get("grandparentTitle")
-    season = meta.get("parentIndex")
-    episode = meta.get("index")
+    season = meta.get("parentIndex", meta.get("season"))
+    episode = meta.get("index", meta.get("episode"))
 
     def _unwatch_task():
         conn = get_db_connection()
@@ -1383,18 +1420,19 @@ async def kodi_unwatch_webhook(request: Request):
         try:
             cursor = conn.cursor()
             row = None
-            if kodi_id:
-                cursor.execute("SELECT * FROM watch_history WHERE kodi_id = ?", (kodi_id,))
+            found = find_existing_rows(
+                cursor, media_type,
+                tmdb_id=tmdb_id, imdb_id=imdb_id, tvdb_id=tvdb_id,
+                show_tmdb_id=show_tmdb_id, show_imdb_id=show_imdb_id, show_tvdb_id=show_tvdb_id,
+                show_title=show_title, season=season, episode=episode, title=title, year=year,
+            )
+            if found:
+                cursor.execute("SELECT * FROM watch_history WHERE id = ?", (found[0][0],))
                 row = cursor.fetchone()
-            if not row and media_type == "episode":
-                if show_title and season is not None and episode is not None:
-                    cursor.execute("SELECT * FROM watch_history WHERE media_type='episode' AND show_title=? AND season=? AND episode=?", (show_title, season, episode))
-                    row = cursor.fetchone()
-            if not row and tmdb_id:
-                cursor.execute("SELECT * FROM watch_history WHERE tmdb_id = ?", (tmdb_id,))
-                row = cursor.fetchone()
-            if not row and title:
-                cursor.execute("SELECT * FROM watch_history WHERE title = ?", (title,))
+            if not row and kodi_id:
+                cursor.execute(
+                    "SELECT * FROM watch_history WHERE kodi_id = ? AND media_type = ? "
+                    "ORDER BY watched_at DESC, id DESC LIMIT 1", (kodi_id, media_type))
                 row = cursor.fetchone()
 
             if not row:
@@ -1492,10 +1530,8 @@ def confirm_kodi_sync(req: ConfirmSyncRequest):
         """, (item_id, client_id, now_utc))
 
     # Prune tombstone records older than configured retention period (default: 1095 days / 3 years)
-    cursor.execute(f"""
-        DELETE FROM deleted_history 
-        WHERE deleted_at < datetime('now', '-{DELETED_HISTORY_RETENTION_DAYS} days')
-    """)
+    tombstone_cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=DELETED_HISTORY_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cursor.execute("DELETE FROM deleted_history WHERE deleted_at < ?", (tombstone_cutoff,))
     # Clean up orphan ACKs whose parents have been pruned
     cursor.execute("""
         DELETE FROM deleted_history_acks 
@@ -1629,6 +1665,25 @@ def get_server_time():
 class LoginRequest(BaseModel):
     password: str
 
+TRUST_PROXY = os.getenv("TRUST_PROXY", "false").lower() == "true"
+
+def get_client_ip(request: Request) -> str:
+    """Client IP. X-Forwarded-For / X-Real-IP are only trusted when TRUST_PROXY=true
+    (otherwise anybody can fake them and bypass the login rate limit)."""
+    if TRUST_PROXY:
+        f_ip = request.headers.get("x-forwarded-for")
+        if f_ip:
+            return f_ip.split(",")[0].strip()
+        r_ip = request.headers.get("x-real-ip")
+        if r_ip:
+            return r_ip.strip()
+    return request.client.host if request.client else "unknown"
+
+def request_is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    return TRUST_PROXY and request.headers.get("x-forwarded-proto", "").lower() == "https"
+
 _login_failures = {} # ip -> list of float timestamps
 
 def _check_login_rate_limit(client_ip: str):
@@ -1640,13 +1695,7 @@ def _check_login_rate_limit(client_ip: str):
 
 @app.post("/api/login")
 def login(req: LoginRequest, request: Request):
-    f_ip = request.headers.get("x-forwarded-for")
-    if f_ip:
-        client_ip = f_ip.split(",")[0].strip()
-    elif request.headers.get("x-real-ip"):
-        client_ip = request.headers.get("x-real-ip").strip()
-    else:
-        client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
 
     _check_login_rate_limit(client_ip)
 
@@ -1667,7 +1716,8 @@ def login(req: LoginRequest, request: Request):
     if hmac.compare_digest(pwd_hash, WEB_HASH):
         _login_failures.pop(client_ip, None)
         res = JSONResponse(content={"success": True})
-        res.set_cookie(key="syncpk_session", value=make_session_cookie(), httponly=True, samesite="lax", max_age=86400 * 30)
+        res.set_cookie(key="syncpk_session", value=make_session_cookie(), httponly=True,
+                       samesite="lax", secure=request_is_https(request), max_age=86400 * 30)
         return res
 
     _login_failures.setdefault(client_ip, []).append(time.time())
@@ -1846,14 +1896,17 @@ def delete_history_item(item_id: int, scope: str = "episode", sync_remote: bool 
                 if cursor.fetchone()[0] == 0:
                     try:
                         os.remove(os.path.join(CACHE_PATH, "posters", p_path))
-                    except: pass
+                    except Exception: pass
             if f_path:
                 cursor.execute("SELECT COUNT(*) FROM watch_history WHERE fanart_path = ?", (f_path,))
                 if cursor.fetchone()[0] == 0:
                     try:
                         os.remove(os.path.join(CACHE_PATH, "fanarts", f_path))
-                    except: pass
-                
+                    except Exception: pass
+
+        # Commit after EVERY item so the DB is never locked while we wait for Plex
+        conn.commit()
+
     conn.commit()
     conn.close()
     
@@ -1882,7 +1935,7 @@ def clean_image_cache(authorization: str = Depends(verify_api_key)):
                 try:
                     os.remove(os.path.join(posters_dir, filename))
                     deleted_count += 1
-                except: pass
+                except Exception: pass
 
     fanarts_dir = os.path.join(CACHE_PATH, "fanarts")
     if os.path.exists(fanarts_dir):
@@ -1891,7 +1944,7 @@ def clean_image_cache(authorization: str = Depends(verify_api_key)):
                 try:
                     os.remove(os.path.join(fanarts_dir, filename))
                     deleted_count += 1
-                except: pass
+                except Exception: pass
 
     return {"status": "success", "deleted": deleted_count}
 
@@ -1989,11 +2042,11 @@ def mutate_plex_activity(node_id, action, watched_at_graphql=None, title="", max
                             print(f"⚠️ [{action}] Rate Limit GraphQL. Esperando {retry_s}s...")
                             if main_loop:
                                 try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_wait", "seconds": retry_s})), main_loop)
-                                except: pass
+                                except Exception: pass
                             time.sleep(retry_s)
                             if main_loop:
                                 try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_resume"})), main_loop)
-                                except: pass
+                                except Exception: pass
                     
                     print(f"⚠️ [{action}] Error GraphQL transitorio, reintentando: {resp_json['errors']}", flush=True)
                     time.sleep(2) # Default delay if other transient error
@@ -2009,11 +2062,11 @@ def mutate_plex_activity(node_id, action, watched_at_graphql=None, title="", max
                 retry_after = int(r.headers.get("Retry-After", 5))
                 if main_loop:
                     try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_wait", "seconds": retry_after})), main_loop)
-                    except: pass
+                    except Exception: pass
                 time.sleep(retry_after)
                 if main_loop:
                     try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_resume"})), main_loop)
-                    except: pass
+                    except Exception: pass
                 continue
         except Exception:
             pass
@@ -2120,10 +2173,10 @@ def unscrobble_plex(item):
         rating_key = None
         
         if media_type == "movie":
-            matched = match_movie({"movie": {"title": title}}, plex_movies, tmdb_id)
+            matched = match_movie({"movie": {"title": title}}, plex_movies, tmdb_id, year=item.get("year"), imdb_id=item.get("imdb_id"), tvdb_id=item.get("tvdb_id"))
             if matched: rating_key = matched.get("ratingKey")
         else:
-            matched = match_show({"show": {"title": show_title}}, plex_shows, show_tmdb_id)
+            matched = match_show({"show": {"title": show_title}}, plex_shows, show_tmdb_id, year=item.get("show_year"), show_imdb_id=item.get("show_imdb_id"), show_tvdb_id=item.get("show_tvdb_id"))
             if matched:
                 parent_key = matched  # match_show returns ratingKey string directly
                 ep_url = f"{PLEX_URL}/library/metadata/{parent_key}/allLeaves"
@@ -2211,11 +2264,11 @@ def perform_plex_surgery(item: dict, watched_at_local: str, main_loop=None):
                         print(f"  ⚠️ Rate limited (429) for {item.get('title')}. Response: {s_res.text}. Retrying in 15s...")
                         if main_loop:
                             try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_wait", "seconds": 15})), main_loop)
-                            except: pass
+                            except Exception: pass
                         time.sleep(15)
                         if main_loop:
                             try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_resume"})), main_loop)
-                            except: pass
+                            except Exception: pass
                         continue
                     elif s_res.status_code in (401, 403):
                         print(f"  ❌ Auth failure HTTP {s_res.status_code} for {item.get('title')}. Aborting surgery.")
@@ -2273,7 +2326,7 @@ def get_cloud_episodes_for_scope(plex_show_guid, ref_season, ref_episode, scope)
     try:
         ref_season = int(ref_season)
         ref_episode = int(ref_episode)
-    except:
+    except Exception:
         pass
         
     for s in seasons_data:
@@ -2281,7 +2334,7 @@ def get_cloud_episodes_for_scope(plex_show_guid, ref_season, ref_episode, scope)
         if s_index is None: continue
         try:
             s_index = int(s_index)
-        except:
+        except Exception:
             continue
             
         if scope == "season" and s_index != ref_season:
@@ -2303,7 +2356,7 @@ def get_cloud_episodes_for_scope(plex_show_guid, ref_season, ref_episode, scope)
                     ep_index = ep.get("index")
                     if ep_index is None: continue
                     try: ep_index = int(ep_index)
-                    except: continue
+                    except Exception: continue
                     
                     if scope == "exact_episode" and ep_index != ref_episode:
                         continue
@@ -2401,11 +2454,11 @@ def _update_in_background(item_id: int, req: UpdateHistoryRequest, main_loop=Non
         return {"success": True}
         
     # Sort chronologically (S1E1, S1E2...)
-    sorted_items = sorted(items_to_modify, key=lambda x: (x.get("season", 0), x.get("episode", 0)))
+    sorted_items = sorted(items_to_modify, key=lambda x: (x.get("season") or 0, x.get("episode") or 0))
     
     if main_loop:
         try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_start", "total": total_items, "scope": scope, "season": item.get('season', ''), "show_title": item.get('show_title', item.get('title', ''))})), main_loop)
-        except: pass
+        except Exception: pass
     
     # 2. Perform Plex Cloud Surgery and Update DB with new watched_at & created_at
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2582,7 +2635,7 @@ def _update_in_background(item_id: int, req: UpdateHistoryRequest, main_loop=Non
         
         if main_loop:
             try: asyncio.run_coroutine_threadsafe(manager.broadcast(json.dumps({"type": "bulk_update_progress", "current": success_count, "total": total_items, "item_title": item.get("title"), "season": item.get("season", ""), "episode": item.get("episode", "")})), main_loop)
-            except: pass
+            except Exception: pass
         
     if success_count == total_items:
         print("[background] Update success")
@@ -2771,6 +2824,8 @@ async def fix_history_match(req: FixMatchRequest, authorization: str = Depends(v
                 SET media_type = 'movie',
                     tmdb_id = ?,
                     show_tmdb_id = NULL,
+                    imdb_id = NULL,
+                    tvdb_id = NULL,
                     season = NULL,
                     episode = NULL,
                     show_title = NULL,
@@ -2812,6 +2867,11 @@ async def fix_history_match(req: FixMatchRequest, authorization: str = Depends(v
                     UPDATE watch_history
                     SET media_type = 'episode',
                         show_tmdb_id = ?,
+                        show_imdb_id = NULL,
+                        show_tvdb_id = NULL,
+                        tmdb_id = NULL,
+                        imdb_id = NULL,
+                        tvdb_id = NULL,
                         season = ?,
                         episode = ?,
                         title = COALESCE(?, title),
@@ -2905,7 +2965,7 @@ def get_oldest_date(rating_key, metadata_id, xml_watched_at):
                 for s in sessions:
                     vat = s.get("viewedAt")
                     if vat:
-                        utc_dt = datetime.datetime.utcfromtimestamp(vat)
+                        utc_dt = datetime.datetime.fromtimestamp(vat, tz=datetime.timezone.utc)
                         fechas.append(utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ'))
             except Exception as json_err:
                 print(f"⚠️ Error parsing JSON from local history for {rating_key}: {json_err}", flush=True)
@@ -2936,12 +2996,12 @@ def build_payload_from_plex(item, media_type, show_map=None, exact_watched_at=No
         return None
         
     if exact_watched_at:
-        utc_dt = datetime.datetime.utcfromtimestamp(exact_watched_at)
+        utc_dt = datetime.datetime.fromtimestamp(exact_watched_at, tz=datetime.timezone.utc)
         watched_at = utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
     else:
         last_viewed_at = item.get("lastViewedAt")
         if last_viewed_at:
-            utc_dt = datetime.datetime.utcfromtimestamp(last_viewed_at)
+            utc_dt = datetime.datetime.fromtimestamp(last_viewed_at, tz=datetime.timezone.utc)
             watched_at = utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
             
             guid = item.get("guid", "")
@@ -2999,6 +3059,7 @@ def push_all_to_db(main_loop=None):
     print("Starting FULL PUSH from Plex to local DB (Library Scan)...")
     
     payloads = []
+    scan_failed = False
     sections = get_plex_libraries()
     
     # Phase 0: Pre-flight to get total items for WebSocket progress
@@ -3033,7 +3094,7 @@ def push_all_to_db(main_loop=None):
                 "total": total_items_to_process
             })
             asyncio.run_coroutine_threadsafe(manager.broadcast(msg), main_loop)
-        except: pass
+        except Exception: pass
     
     processed_items_count = 0
     
@@ -3060,9 +3121,11 @@ def push_all_to_db(main_loop=None):
                             }
                         start += size
                     else:
+                        scan_failed = True
                         break
                 except Exception as e:
                     print(f"Error mapping shows in section {sec['key']}: {e}")
+                    scan_failed = True
                     break
 
     # Phase B: Immediate Extraction and Insertion
@@ -3128,14 +3191,17 @@ def push_all_to_db(main_loop=None):
                             
                     start += size
                 else:
+                    scan_failed = True
                     break
             except Exception as e:
                 print(f"Error scanning section {sec['key']}: {e}")
+                scan_failed = True
                 break
             
     conn.close()
     _notify_step1(total_items_to_process, "Finished")
     print(f"✅ Initial Sync completed! {count} items processed.")
+    return not scan_failed
     
 def push_recent_to_db(last_sync_utc_str, main_loop=None):
     print("Starting INCREMENTAL PUSH from Plex to local DB...")
@@ -3144,28 +3210,34 @@ def push_recent_to_db(last_sync_utc_str, main_loop=None):
         last_sync_ts = int(last_sync_dt.replace(tzinfo=datetime.timezone.utc).timestamp())
     except Exception:
         last_sync_ts = 0
-        
+    # Safety margin: re-read the last 2 minutes (duplicates are ignored by dedupe)
+    last_sync_ts = max(0, last_sync_ts - 120)
+
     my_id = get_my_plex_account_id()
     recent_sessions = []
-    
+    fetch_failed = False
+
     offset = 0
     limit = 50
-    
+
     while True:
         url = f"{PLEX_URL}/status/sessions/history/all?sort=viewedAt:desc&X-Plex-Container-Start={offset}&X-Plex-Container-Size={limit}"
         try:
             r = requests.get(url, headers=plex_headers, timeout=15)
         except Exception as e:
-            print(f"Error fetching history: {e}")
+            print(f"Error fetching history: {sanitize_log(str(e))}")
+            fetch_failed = True
             break
-            
-        if r.status_code != 200: 
+
+        if r.status_code != 200:
+            print(f"Error fetching history: Plex answered HTTP {r.status_code}")
+            fetch_failed = True
             break
-            
+
         raw_sessions = r.json().get("MediaContainer", {}).get("Metadata", [])
         if not raw_sessions:
             break
-            
+
         should_break = False
         for s in raw_sessions:
             if s.get("viewedAt", 0) < last_sync_ts:
@@ -3173,24 +3245,26 @@ def push_recent_to_db(last_sync_utc_str, main_loop=None):
                 break
             if not my_id or str(s.get("accountID", "")) == my_id:
                 recent_sessions.append(s)
-                
+
         if should_break or len(raw_sessions) < limit:
             break
-            
+
         offset += limit
-    
+
     if not recent_sessions:
         print("No new watches in Plex since last sync.")
-        return
-        
+        return not fetch_failed
+
     print(f"Found {len(recent_sessions)} recent watches in Plex. Processing...")
-    
+
+    detail_failed = False
     payloads = []
     for session in recent_sessions:
         r_key = session.get("ratingKey")
         viewed_at = session.get("viewedAt")
-        if not r_key or not viewed_at: continue
-            
+        if not r_key or not viewed_at:
+            continue
+
         try:
             det_r = requests.get(f"{PLEX_URL}/library/metadata/{r_key}", headers=plex_headers, timeout=10)
             if det_r.status_code == 200:
@@ -3200,16 +3274,22 @@ def push_recent_to_db(last_sync_utc_str, main_loop=None):
                     payload = build_payload_from_plex(item_data, m_type, exact_watched_at=viewed_at)
                     if payload:
                         payloads.append(payload)
+            elif det_r.status_code != 404:
+                # 404 = the item was removed from Plex meanwhile (nothing to retry).
+                detail_failed = True
         except Exception as e:
-            print(f"[push_recent_to_db] Error processing ratingKey {r_key}: {e}")
-            
+            print(f"[push_recent_to_db] Error processing ratingKey {r_key}: {sanitize_log(str(e))}")
+            detail_failed = True
+
     if payloads:
         conn = get_db_connection()
-        cursor = conn.cursor()
-        for p in payloads:
-            process_plex_payload(p, cursor, is_bulk=False)
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            for p in payloads:
+                process_plex_payload(p, cursor, is_bulk=False)
+            conn.commit()
+        finally:
+            conn.close()
         print(f"🚀 Incremental items processed.")
         if main_loop:
             try:
@@ -3217,7 +3297,7 @@ def push_recent_to_db(last_sync_utc_str, main_loop=None):
                 asyncio.run_coroutine_threadsafe(manager.broadcast(msg), main_loop)
             except Exception:
                 pass
-    return True
+    return not (fetch_failed or detail_failed)
 
 _plex_items_cache = {"data": None, "ts": 0}
 _CACHE_TTL = 300  # 5 minutos
@@ -3249,18 +3329,20 @@ def get_plex_items_map(force_refresh=False):
     _plex_items_cache["ts"] = now
     return plex_movies, plex_shows
 
-def match_movie(movie_data, plex_movies, tmdb_id=None, year=None):
-    # 1. Match by GUID (highest priority)
-    if tmdb_id:
-        for pm in plex_movies:
-            _, pm_tmdb, _ = extract_ids(pm.get("Guid", []))
-            if pm_tmdb == str(tmdb_id):
-                return pm
+def match_movie(movie_data, plex_movies, tmdb_id=None, year=None, imdb_id=None, tvdb_id=None):
+    # 1. Strict cascade by external IDs: TMDB -> IMDb -> TVDB (highest priority first)
+    # extract_ids() returns (imdb_id, tmdb_id, tvdb_id) -> indices (1, 0, 2)
+    for idx, target_val in ((1, tmdb_id), (0, imdb_id), (2, tvdb_id)):
+        if target_val:
+            t_str = str(target_val)
+            for pm in plex_movies:
+                if extract_ids(pm.get("Guid", []))[idx] == t_str:
+                    return pm
     # 2. Match by exact title + year
-    title = movie_data.get("movie", {}).get("title", "").lower()
+    title = (movie_data.get("movie", {}).get("title") or "").lower()
     candidates = []
     for pm in plex_movies:
-        if pm.get("title", "").lower() == title:
+        if (pm.get("title") or "").lower() == title:
             if year and pm.get("year") and abs(int(pm.get("year")) - int(year)) <= 1:
                 return pm  # exact match title+year -> return immediately
             candidates.append(pm)
@@ -3269,18 +3351,19 @@ def match_movie(movie_data, plex_movies, tmdb_id=None, year=None):
         return candidates[0]
     return None
 
-def match_show(show_data, plex_shows, show_tmdb_id=None, year=None):
-    # 1. GUID
-    if show_tmdb_id:
-        for ps in plex_shows:
-            _, ps_tmdb, _ = extract_ids(ps.get("Guid", []))
-            if ps_tmdb == str(show_tmdb_id):
-                return ps.get("ratingKey")
+def match_show(show_data, plex_shows, show_tmdb_id=None, year=None, show_imdb_id=None, show_tvdb_id=None):
+    # 1. Strict cascade by external IDs: TMDB -> IMDb -> TVDB
+    for idx, target_val in ((1, show_tmdb_id), (0, show_imdb_id), (2, show_tvdb_id)):
+        if target_val:
+            t_str = str(target_val)
+            for ps in plex_shows:
+                if extract_ids(ps.get("Guid", []))[idx] == t_str:
+                    return ps.get("ratingKey")
     # 2. Exact title + year
-    title = show_data.get("show", {}).get("title", "").lower()
+    title = (show_data.get("show", {}).get("title") or "").lower()
     candidates = []
     for ps in plex_shows:
-        ps_title = ps.get("title", "").lower()
+        ps_title = (ps.get("title") or "").lower()
         if ps_title == title:
             if year and ps.get("year") and abs(int(ps.get("year")) - int(year)) <= 1:
                 return ps.get("ratingKey")
@@ -3365,6 +3448,8 @@ def push_cloud_orphans_to_db(main_loop=None):
     
     processed_shows = set()
     show_titles_cache = {}
+    cloud_failed = False
+    history_failed = [False]
     
     task_queue = queue.Queue()
     result_queue = queue.Queue()
@@ -3391,12 +3476,10 @@ def push_cloud_orphans_to_db(main_loop=None):
                 "step": 1,
                 "count": count,
                 "orphans": orphans,
-                "updates": updates,
-                "orphans": orphans,
                 "updates": updates
             })
             asyncio.run_coroutine_threadsafe(manager.broadcast(msg), main_loop)
-        except: pass
+        except Exception: pass
 
     def worker_loop():
         while True:
@@ -3458,7 +3541,7 @@ def push_cloud_orphans_to_db(main_loop=None):
                                 if gp_data:
                                     cloud_title = gp_data[0].get("title")
                                     cloud_guids = gp_data[0].get("Guid", [])
-                        except: pass
+                        except Exception: pass
                         
                         p["_cloud_gp_title"] = cloud_title
                         p["_cloud_gp_guids"] = cloud_guids
@@ -3525,7 +3608,9 @@ def push_cloud_orphans_to_db(main_loop=None):
                 except Exception as e:
                     if time.time() - start_time > 600: break
                     time.sleep(3)
-            if not success: break
+            if not success:
+                history_failed[0] = True
+                break
                 
     def writer_loop():
         nonlocal count_orphans, count_updates, items_notified
@@ -3561,7 +3646,7 @@ def push_cloud_orphans_to_db(main_loop=None):
                                     cursor.execute("UPDATE watch_history SET watched_at = ?, created_at = ? WHERE id = ?", (cloud_date, now_utc, local_items_by_guid[guid]["id"]))
                                     local_items_by_guid[guid]["watched_at"] = cloud_date
                                     count_updates += 1
-                            except: pass
+                            except Exception: pass
                     else:
                         task_queue.put({"type": "orphan", "node": node, "meta": meta, "guid": guid, "cloud_date": cloud_date})
                         
@@ -3656,7 +3741,9 @@ def push_cloud_orphans_to_db(main_loop=None):
                 if time.time() - start_time > 600: break
                 time.sleep(3)
                 
-        if not success: break
+        if not success:
+            cloud_failed = True
+            break
             
         data = resp_json.get("data")
         if not data: break
@@ -3718,6 +3805,7 @@ def push_cloud_orphans_to_db(main_loop=None):
     
     conn.close()
     print(f"✅ Smart Extractor V2 completed! Inserted {count_orphans} orphans and updated {count_updates} dates.")
+    return not (cloud_failed or history_failed[0])
 
 
 def run_sync(main_loop=None):
@@ -3725,7 +3813,10 @@ def run_sync(main_loop=None):
     last_sync = settings.get("last_sync_date")
     is_first_sync = not last_sync
     sync_ok = False
-    
+    # Use the START time: anything watched while the sync was running is picked
+    # up by the next run (duplicates are harmless thanks to same-day dedupe).
+    sync_started_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     try:
         if is_first_sync:
             res1 = push_all_to_db(main_loop)
@@ -3735,29 +3826,34 @@ def run_sync(main_loop=None):
             res = push_recent_to_db(last_sync, main_loop=main_loop)
             sync_ok = (res is not False)
     except Exception as e:
-        print(f"❌ Error during sync execution: {e}")
+        print(f"❌ Error during sync execution: {sanitize_log(str(e))}")
         sync_ok = False
-        
+
     if sync_ok:
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        settings["last_sync_date"] = now_utc
+        settings = load_settings()  # re-read: other code may have changed it meanwhile
+        settings["last_sync_date"] = sync_started_utc
         save_settings(settings)
-        print(f"Sync completed. Date updated: {now_utc}")
+        print(f"Sync completed. Date updated: {sync_started_utc}")
     else:
         print(f"⚠️ Sync failed or was incomplete. Preserving last_sync_date: {last_sync}")
+    return sync_ok
 
 is_initial_syncing = False
 
 async def sync_loop():
     while True:
+        ok = True
         try:
             if not is_initial_syncing:
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, lambda: run_sync(loop))
+                ok = await loop.run_in_executor(None, lambda: run_sync(loop))
         except Exception as e:
             print(f"Error in sync loop: {e}")
-        
-        sleep_time = 86400 if HAS_PLEX_PASS else SYNC_INTERVAL
+            ok = False
+
+        # With Plex Pass the webhook is the main path, so poll once a day... but
+        # if the last attempt failed, retry at the normal short interval.
+        sleep_time = 86400 if (HAS_PLEX_PASS and ok is not False) else SYNC_INTERVAL
         print(f"Sleeping {sleep_time} seconds...")
         await asyncio.sleep(sleep_time)
 
@@ -3805,7 +3901,10 @@ async def docker_update_checker():
                         notify_updates = os.getenv("NOTIFY_UPDATES", "true").lower() == "true"
                         
                         status_file = os.path.join(DATA_DIR, "update_status.json")
-                        has_new = bool(remote_ver and remote_ver != local_ver and remote_ver != ignored_version and notify_updates)
+                        def _ver_tuple(v: str):
+                            return tuple(int(x) for x in re.findall(r'\d+', v or '0'))
+                        is_newer = bool(remote_ver and _ver_tuple(remote_ver) > _ver_tuple(local_ver))
+                        has_new = bool(is_newer and remote_ver != ignored_version and notify_updates)
                         try:
                             with open(status_file, "w", encoding="utf-8") as f:
                                 json.dump({"update_available": remote_ver if has_new else False}, f)
@@ -3889,7 +3988,7 @@ def fetch_external_ratings(imdb_id: Optional[str] = None, tmdb_id: Optional[Any]
     # 1. Fetch from OMDb
     if OMDB_API_KEY and imdb_id:
         try:
-            omdb_url = f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={imdb_id}"
+            omdb_url = f"https://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={imdb_id}"
             omdb_res = requests.get(omdb_url, timeout=4)
             if omdb_res.status_code == 200:
                 omdb_data = omdb_res.json()
@@ -3910,7 +4009,7 @@ def fetch_external_ratings(imdb_id: Optional[str] = None, tmdb_id: Optional[Any]
                     if "metacritic" not in ratings and omdb_data.get("Metascore") and omdb_data["Metascore"] != "N/A":
                         ratings["metacritic"] = f"{omdb_data['Metascore']}%"
         except Exception as e:
-            print(f"[OMDb] Warning fetching ratings: {e}", flush=True)
+            print(f"[OMDb] Warning fetching ratings: {sanitize_log(str(e))}", flush=True)
 
     # 2. Fetch from MDBList if missing any of the three ratings
     needs_imdb = "imdb" not in ratings
@@ -3948,7 +4047,7 @@ def fetch_external_ratings(imdb_id: Optional[str] = None, tmdb_id: Optional[Any]
                                 if val:
                                     ratings["metacritic"] = f"{val}%"
         except Exception as e:
-            print(f"[MDBList] Warning fetching ratings: {e}", flush=True)
+            print(f"[MDBList] Warning fetching ratings: {sanitize_log(str(e))}", flush=True)
 
     return ratings
 
@@ -3966,21 +4065,21 @@ def fetch_episode_external_ratings(ep_imdb_id: Optional[str] = None, show_imdb_i
         try:
             omdb_data = None
             if ep_imdb_id:
-                res = requests.get(f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={ep_imdb_id}", timeout=4)
+                res = requests.get(f"https://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={ep_imdb_id}", timeout=4)
                 if res.status_code == 200:
                     d = res.json()
                     if d.get("Response") == "True" and d.get("imdbRating") and d.get("imdbRating") != "N/A":
                         omdb_data = d
 
             if not omdb_data and show_imdb_id and season is not None and episode is not None:
-                res = requests.get(f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={show_imdb_id}&Season={season}&Episode={episode}", timeout=4)
+                res = requests.get(f"https://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={show_imdb_id}&Season={season}&Episode={episode}", timeout=4)
                 if res.status_code == 200:
                     d = res.json()
                     if d.get("Response") == "True" and d.get("imdbRating") and d.get("imdbRating") != "N/A":
                         omdb_data = d
 
             if not omdb_data and show_imdb_id:
-                res = requests.get(f"http://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={show_imdb_id}", timeout=4)
+                res = requests.get(f"https://www.omdbapi.com/?apikey={OMDB_API_KEY}&i={show_imdb_id}", timeout=4)
                 if res.status_code == 200:
                     d = res.json()
                     if d.get("Response") == "True":
@@ -4003,7 +4102,7 @@ def fetch_episode_external_ratings(ep_imdb_id: Optional[str] = None, show_imdb_i
                 if "metacritic" not in ratings and omdb_data.get("Metascore") and omdb_data["Metascore"] != "N/A":
                     ratings["metacritic"] = f"{omdb_data['Metascore']}%"
         except Exception as e:
-            print(f"[OMDb] Warning fetching episode ratings: {e}", flush=True)
+            print(f"[OMDb] Warning fetching episode ratings: {sanitize_log(str(e))}", flush=True)
 
     # 2. Fetch from MDBList if missing any rating
     needs_imdb = "imdb" not in ratings
@@ -4042,7 +4141,7 @@ def fetch_episode_external_ratings(ep_imdb_id: Optional[str] = None, show_imdb_i
                                 if val:
                                     ratings["metacritic"] = f"{val}%"
         except Exception as e:
-            print(f"[MDBList] Warning fetching episode ratings: {e}", flush=True)
+            print(f"[MDBList] Warning fetching episode ratings: {sanitize_log(str(e))}", flush=True)
 
     return ratings
 
@@ -4605,6 +4704,8 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(verify_api_ke
         # --- PHASE 2: Download TMDB images ---
         poster_path = None
         fanart_path = None
+        updated_info = None
+        now_created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
             target_tmdb = None if req.media_type == "episode" else req.tmdb_id
             show_tmdb = req.tmdb_id if req.media_type == "episode" else None
@@ -4629,16 +4730,16 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(verify_api_ke
         if req.media_type == "movie":
             m_title = (updated_info.get("title") if updated_info else None) or req.title
             cursor.execute("""
-                INSERT INTO watch_history (origin, title, media_type, tmdb_id, watched_at, poster_path, fanart_path, plex_guid, duration, year)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (final_origin, m_title, req.media_type, req.tmdb_id, final_watched_at, poster_path, fanart_path, plex_guid, found_duration, target_year))
+                INSERT INTO watch_history (origin, title, media_type, tmdb_id, watched_at, created_at, poster_path, fanart_path, plex_guid, duration, year)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (final_origin, m_title, req.media_type, req.tmdb_id, final_watched_at, now_created, poster_path, fanart_path, plex_guid, found_duration, target_year))
         else:
             ep_title = (updated_info.get("title") if updated_info else None) or f"Episode {req.episode}"
             s_title = (updated_info.get("show_title") if updated_info else None) or req.title
             cursor.execute("""
-                INSERT INTO watch_history (origin, title, show_title, media_type, show_tmdb_id, season, episode, watched_at, poster_path, fanart_path, plex_guid, plex_show_guid, duration, show_year)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (final_origin, ep_title, s_title, req.media_type, req.tmdb_id, req.season, req.episode, final_watched_at, poster_path, fanart_path, plex_guid, found_show_guid, found_duration, target_year))
+                INSERT INTO watch_history (origin, title, show_title, media_type, show_tmdb_id, season, episode, watched_at, created_at, poster_path, fanart_path, plex_guid, plex_show_guid, duration, show_year)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (final_origin, ep_title, s_title, req.media_type, req.tmdb_id, req.season, req.episode, final_watched_at, now_created, poster_path, fanart_path, plex_guid, found_show_guid, found_duration, target_year))
 
         conn.commit()
         conn.close()
@@ -4652,7 +4753,19 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(verify_api_ke
 
 @app.get("/api/ui_config")
 def get_ui_config():
+    app_version = "dev"
+    for vf in (os.path.join(BASE_DIR, ".ver"), os.path.join(DATA_DIR, ".ver")):
+        if os.path.exists(vf):
+            try:
+                with open(vf, "r", encoding="utf-8") as f:
+                    v = f.read().strip().lstrip("vV")
+                if v:
+                    app_version = v
+                    break
+            except Exception:
+                pass
     return {
+        "app_version": app_version,
         "fanart_mask_opacity": os.getenv("FANART_MASK_OPACITY", "0.3"),
         "dashboard_language": os.getenv("DASHBOARD_LANGUAGE", "auto"),
         "ui_poster_w": os.getenv("UI_POSTER_W", "108"),
@@ -4799,6 +4912,8 @@ async def save_config(payload: ConfigPayload):
         def _is_masked(v: str) -> bool:
             return bool(v) and "..." in v and v.endswith(v[-4:]) and len(v) < 20
         old_plex_token = env_vars.get("PLEX_TOKEN")
+        if not re.match(r"^https?://", (payload.plex_url or "").strip()):
+            return {"status": "error", "message": "Plex URL must start with http:// or https://"}
         env_vars["PLEX_URL"] = payload.plex_url
         if not _is_masked(payload.plex_token):   env_vars["PLEX_TOKEN"]     = payload.plex_token
         if not _is_masked(payload.tmdb_api_key): env_vars["TMDB_API_KEY"]   = payload.tmdb_api_key
@@ -4962,7 +5077,7 @@ async def save_config(payload: ConfigPayload):
             try:
                 # FILE_ATTRIBUTE_HIDDEN = 2
                 ctypes.windll.kernel32.SetFileAttributesW(env_path, 2)
-            except:
+            except Exception:
                 pass
                 
         # Reload all globals from the freshly written .env
@@ -5001,17 +5116,50 @@ async def save_config(payload: ConfigPayload):
 
 @app.post("/api/config/restore", dependencies=[Depends(verify_api_key)])
 def restore_config():
+    """Reset appearance/behaviour settings to the template defaults but KEEP
+    credentials, tokens and hashes (otherwise the server locks the user out)."""
     example_path = os.path.join(DATA_DIR, ".env.example")
     if not os.path.exists(example_path):
         example_path = os.path.join(BASE_DIR, ".env.example")
     if not os.path.exists(example_path):
         return {"status": "error", "message": "Default configuration template (.env.example) not found."}
-    
+
+    PRESERVE = {
+        "PLEX_URL", "PLEX_TOKEN", "PLEX_CLIENT_ID", "HAS_PLEX_PASS", "PLEX_ACCOUNT_ID",
+        "TMDB_API_KEY", "OMDB_API_KEY", "MDBLIST_API_KEY",
+        "SALT", "WEB_SALT", "WEB_HASH", "API_HASH", "API_TOKEN_RAW",
+        "IGNORED_UPDATE_VERSION", "DELETED_HISTORY_RETENTION_DAYS", "TRUST_PROXY",
+    }
+    current = {}
+    if os.path.exists(ENV_PATH):
+        with open(ENV_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    k, v = s.split("=", 1)
+                    current[k.strip()] = v
+
+    with open(example_path, "r", encoding="utf-8") as f:
+        example_lines = f.readlines()
+
+    new_lines = []
+    for line in example_lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in PRESERVE and k in current:
+                new_lines.append(f"{k}={current[k]}\n")
+                continue
+        new_lines.append(line if line.endswith("\n") else line + "\n")
+
     if os.name == 'nt' and os.path.exists(ENV_PATH):
         ctypes.windll.kernel32.SetFileAttributesW(ENV_PATH, 128)
-        
-    shutil.copy(example_path, ENV_PATH)
-    
+
+    tmp_path = ENV_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+    os.replace(tmp_path, ENV_PATH)
+
     if os.name == 'nt':
         ctypes.windll.kernel32.SetFileAttributesW(ENV_PATH, 2)
     else:
@@ -5019,7 +5167,7 @@ def restore_config():
             os.chmod(ENV_PATH, 0o600)
         except Exception:
             pass
-    
+
     reload_settings()
     return {"status": "success"}
 
@@ -5117,7 +5265,7 @@ async def test_omdb(req: TestApiKeyRequest, authorization: Optional[str] = Heade
         return {"success": False, "error": "API Key is required"}
     try:
         async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
-            res = await client.get(f"http://www.omdbapi.com/?apikey={key}&i=tt0944947")
+            res = await client.get(f"https://www.omdbapi.com/?apikey={key}&i=tt0944947")
             if res.status_code == 200:
                 data = res.json()
                 if data.get("Response") == "True":
@@ -5158,7 +5306,7 @@ async def test_mdblist(req: TestApiKeyRequest, authorization: Optional[str] = He
         return {"success": False, "error": sanitize_log(str(e))}
 
 @app.post("/api/setup")
-async def process_setup(data: SetupData):
+async def process_setup(data: SetupData, request: Request):
     # For security, if the .env file already exists, we block any attempt to overwrite it.
     if os.path.exists(ENV_PATH):
         return {"error": "La instalación ya ha sido completada previamente."}
@@ -5194,27 +5342,34 @@ async def process_setup(data: SetupData):
         env_content = f.read()
 
     # 3. Prepare the replacement dictionary
+    def _env_safe(v) -> str:
+        """Single line, no quotes: a value can never inject extra .env lines."""
+        return str(v if v is not None else "").replace("\r", "").replace("\n", "").replace('"', "").strip()
+
+    if not re.match(r"^https?://", (data.plex_url or "").strip()):
+        return {"error": "Plex URL must start with http:// or https://"}
+
     replacements = {
-        "PLEX_URL=": f"PLEX_URL={data.plex_url}",
-        "PLEX_TOKEN=": f"PLEX_TOKEN={data.plex_token}",
+        "PLEX_URL=": f"PLEX_URL={_env_safe(data.plex_url)}",
+        "PLEX_TOKEN=": f"PLEX_TOKEN={_env_safe(data.plex_token)}",
         "HAS_PLEX_PASS=": f"HAS_PLEX_PASS={str(data.has_plex_pass).lower()}",
         "SALT=": f"SALT={salt}",
         "WEB_SALT=": f"WEB_SALT={web_salt}",
         "WEB_HASH=": f"WEB_HASH={web_hash}",
         "API_HASH=": f"API_HASH={api_hash}",
-        "TMDB_API_KEY=": f"TMDB_API_KEY={data.tmdb_api_key}",
-        "OMDB_API_KEY=": f"OMDB_API_KEY={data.omdb_api_key or ''}",
-        "MDBLIST_API_KEY=": f"MDBLIST_API_KEY={data.mdblist_api_key or ''}",
-        "SYNC_LANGUAGE=": f'SYNC_LANGUAGE="{data.sync_language}"',
-        "DASHBOARD_LANGUAGE=": f'DASHBOARD_LANGUAGE="{data.dashboard_language}"',
-        "POSTER_PREF=": f'POSTER_PREF="{data.poster_pref}"',
-        "FANART_PREF=": f'FANART_PREF="{data.fanart_pref}"',
-        "POSTER_QUALITY=": f'POSTER_QUALITY="{data.poster_quality}"',
-        "FANART_QUALITY=": f'FANART_QUALITY="{data.fanart_quality}"',
+        "TMDB_API_KEY=": f"TMDB_API_KEY={_env_safe(data.tmdb_api_key)}",
+        "OMDB_API_KEY=": f"OMDB_API_KEY={_env_safe(data.omdb_api_key)}",
+        "MDBLIST_API_KEY=": f"MDBLIST_API_KEY={_env_safe(data.mdblist_api_key)}",
+        "SYNC_LANGUAGE=": f'SYNC_LANGUAGE="{_env_safe(data.sync_language)}"',
+        "DASHBOARD_LANGUAGE=": f'DASHBOARD_LANGUAGE="{_env_safe(data.dashboard_language)}"',
+        "POSTER_PREF=": f'POSTER_PREF="{_env_safe(data.poster_pref)}"',
+        "FANART_PREF=": f'FANART_PREF="{_env_safe(data.fanart_pref)}"',
+        "POSTER_QUALITY=": f'POSTER_QUALITY="{_env_safe(data.poster_quality)}"',
+        "FANART_QUALITY=": f'FANART_QUALITY="{_env_safe(data.fanart_quality)}"',
         "AUTO_UPDATE=": f"AUTO_UPDATE={str(data.auto_update).lower()}",
         "DEBUG=": f"DEBUG={str(data.debug).lower()}",
         "API_TOKEN_RAW=": f"API_TOKEN_RAW={api_token}",
-        "PLEX_CLIENT_ID=": f"PLEX_CLIENT_ID={data.plex_client_id}"
+        "PLEX_CLIENT_ID=": f"PLEX_CLIENT_ID={_env_safe(data.plex_client_id)}"
     }
 
     # Replace each line without interpreting template escape sequences
@@ -5264,6 +5419,7 @@ async def process_setup(data: SetupData):
         value=make_session_cookie(),
         httponly=True,       # The JS frontend will not be able to read it (XSS protection)
         samesite="lax",      # Basic CSRF Protection
+        secure=request_is_https(request),
         max_age=60*60*24*30  # Expires in 30 days (adjust it to your liking)
     )
     
@@ -5427,9 +5583,11 @@ async def get_cached_media(
         if not is_authed:
             raise HTTPException(status_code=401, detail="Unauthorized")
 
+    if folder not in ("posters", "fanarts"):
+        raise HTTPException(status_code=404, detail="Not Found")
     safe_base = os.path.abspath(CACHE_PATH)
     safe_target = os.path.abspath(os.path.join(CACHE_PATH, folder, filename))
-    if not safe_target.startswith(safe_base):
+    if os.path.commonpath([safe_base, safe_target]) != safe_base:
         raise HTTPException(status_code=403, detail="Forbidden")
     if not os.path.exists(safe_target) or not os.path.isfile(safe_target):
         raise HTTPException(status_code=404, detail="Not Found")

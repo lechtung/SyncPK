@@ -445,5 +445,7 @@
     "action_close": "Cerrar",
     "btn_clear": "Limpiar",
     "media_detail_directed_by": "Dirigido por",
-    "media_detail_created_by": "Creado por"
+    "media_detail_created_by": "Creado por",
+    "overlay_error": "Error",
+    "untitled": "Sin título"
 }

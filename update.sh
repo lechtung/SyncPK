@@ -111,6 +111,7 @@ cleanup() {
                         rm -rf "$RESTORE_TMP"
                         exit 1
                     fi
+                    chown -R syncpk:syncpk "$DATA_DIR" 2>/dev/null || true
                 else
                     echo "[Warning] Staged data extraction failed. Retaining existing data."
                 fi
@@ -210,6 +211,11 @@ find "$CODE_DIR" -mindepth 1 -maxdepth 1 ! -name 'venv' ! -name '.ver' ! -name '
 
 echo "[Info] Applying new code..."
 cp -a "$TMP_DIR/src/server/." "$CODE_DIR/"
+if [ -f "$CODE_DIR/.env.example" ]; then
+    cp -f "$CODE_DIR/.env.example" "$DATA_DIR/.env.example"
+    chown syncpk:syncpk "$DATA_DIR/.env.example" 2>/dev/null || true
+    chmod 644 "$DATA_DIR/.env.example"
+fi
 cp -a "$TMP_DIR/src/update.sh" "$CODE_DIR/update.sh.tmp"
 mv "$CODE_DIR/update.sh.tmp" "$CODE_DIR/update.sh"
 if [ -f "$TMP_DIR/src/install.sh" ]; then

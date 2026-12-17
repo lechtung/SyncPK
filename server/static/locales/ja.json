@@ -430,5 +430,22 @@
     "action_close": "閉じる",
     "btn_clear": "クリア",
     "media_detail_directed_by": "監督",
-    "media_detail_created_by": "クリエイター"
+    "media_detail_created_by": "クリエイター",
+    "overlay_error": "エラー",
+    "untitled": "無題",
+    "setup_ratings_title": "外部評価API",
+    "setup_ratings_sub": "IMDb、Rotten Tomatoes、Metacriticの評価を取得します。どちらのサービスも任意です。",
+    "setup_omdb_label": "OMDB APIキー（任意）",
+    "setup_omdb_hint": "omdbapi.com で無料の OMDb API キーを取得できます。",
+    "setup_mdblist_label": "MDBLIST APIキー（任意）",
+    "setup_mdblist_hint": "mdblist.com で無料の MDBList API キーを取得できます。",
+    "setup_test_omdb_success": "有効な OMDb API キーです！",
+    "setup_test_omdb_fail": "無効な OMDb API キーです。",
+    "setup_test_mdblist_success": "有効な MDBList API キーです！",
+    "setup_test_mdblist_fail": "無効な MDBList API キーです。",
+    "setup_summary_omdb": "OMDb キー",
+    "setup_summary_mdblist": "MDBList キー",
+    "setup_summary_not_configured": "未設定",
+    "config_omdb_api_label": "OMDb APIキー（任意）:",
+    "config_mdblist_api_label": "MDBList APIキー（任意）:"
 }

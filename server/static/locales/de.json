@@ -430,5 +430,22 @@
     "action_close": "Schließen",
     "btn_clear": "Löschen",
     "media_detail_directed_by": "Regie",
-    "media_detail_created_by": "Erstellt von"
+    "media_detail_created_by": "Erstellt von",
+    "overlay_error": "Fehler",
+    "untitled": "Ohne Titel",
+    "setup_ratings_title": "Externe Bewertungs-APIs",
+    "setup_ratings_sub": "Bewertungen von IMDb, Rotten Tomatoes und Metacritic abrufen. Beide Dienste sind optional.",
+    "setup_omdb_label": "OMDB API-SCHLÜSSEL (OPTIONAL)",
+    "setup_omdb_hint": "Holen Sie sich Ihren kostenlosen OMDb API-Schlüssel auf omdbapi.com.",
+    "setup_mdblist_label": "MDBLIST API-SCHLÜSSEL (OPTIONAL)",
+    "setup_mdblist_hint": "Holen Sie sich Ihren kostenlosen MDBList API-Schlüssel auf mdblist.com.",
+    "setup_test_omdb_success": "Gültiger OMDb API-Schlüssel!",
+    "setup_test_omdb_fail": "Ungültiger OMDb API-Schlüssel.",
+    "setup_test_mdblist_success": "Gültiger MDBList API-Schlüssel!",
+    "setup_test_mdblist_fail": "Ungültiger MDBList API-Schlüssel.",
+    "setup_summary_omdb": "OMDb-Schlüssel",
+    "setup_summary_mdblist": "MDBList-Schlüssel",
+    "setup_summary_not_configured": "Nicht konfiguriert",
+    "config_omdb_api_label": "OMDb API-Schlüssel (Optional):",
+    "config_mdblist_api_label": "MDBList API-Schlüssel (Optional):"
 }

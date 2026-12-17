@@ -7,8 +7,6 @@
     <title>SyncPK Setup</title>
     <meta name="description" content="SyncPK initial configuration wizard." />
     <link rel="icon" href="/favicon.ico" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="/vendor/inter.css" rel="stylesheet">
     <link href="/vendor/fontawesome/css/all.min.css" rel="stylesheet">
     <link rel="stylesheet" href="style.css?v=1.12" />
@@ -320,10 +318,10 @@
                 let host = window.location.host;
                 let token = data.api_token_raw || 'ERROR_NO_TOKEN';
 
-                document.getElementById('final-kodi-webhook').value = `http://${host}/webhook/kodi?token=${token}`;
+                document.getElementById('final-kodi-webhook').value = `${window.location.protocol}//${host}/webhook/kodi?token=${token}`;
 
                 if (data.has_plex_pass) {
-                    document.getElementById('final-plex-webhook').value = `http://${host}/webhook/plex?token=${token}`;
+                    document.getElementById('final-plex-webhook').value = `${window.location.protocol}//${host}/webhook/plex?token=${token}`;
                     document.getElementById('plex-webhook-active').style.display = 'block';
                     document.getElementById('plex-webhook-fallback').style.display = 'none';
                     document.getElementById('plex-pass-badge').style.display = 'inline-block';
@@ -400,7 +398,7 @@
                             uiState[0].cur = msg.current;
                             uiState[0].tot = msg.total;
                             updateStepText();
-                            let pct = Math.floor((msg.current / msg.total) * 100);
+                            let pct = msg.total > 0 ? Math.floor((msg.current / msg.total) * 100) : 100;
                             document.getElementById('import-bar-fill').style.width = pct + '%';
                             document.getElementById('import-percentage').textContent = pct + '%';
 
@@ -412,7 +410,7 @@
                             uiState[1].cur = msg.count;
                             uiState[1].orphans = msg.orphans || 0;
                             uiState[1].updates = msg.updates || 0;
-                            let textTemplate = t('import_step2_progress_text') || "{orphans} inseridos / {updates} atualizados";
+                            let textTemplate = t('import_step2_progress_text') || "{orphans} inserted / {updates} updated";
                             let progressText = textTemplate.replace('{orphans}', uiState[1].orphans).replace('{updates}', uiState[1].updates);
                             document.getElementById('import-cloud-count').textContent = progressText;
 
@@ -451,8 +449,17 @@
                         }
                     }
                     else if (msg.type === 'import_done') {
-                        // Disable the polling safety net (primary close is handled by batch_update above)
                         document.dispatchEvent(new Event('import_done_received'));
+                        if (!uiState[0].done) finishStep(0);
+                        if (!uiState[1].done) finishStep(1);
+                        if (!uiState[2].done) {
+                            const waitForStep3 = () => {
+                                if (uiState[2].done) return;
+                                if (currentStepIdx < 2) { setTimeout(waitForStep3, 300); return; }
+                                finishStep(2);
+                            };
+                            setTimeout(waitForStep3, 300);
+                        }
                     }
                 } catch (e) {
                     console.error("WS Parse error", e);

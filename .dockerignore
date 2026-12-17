@@ -8,6 +8,11 @@
 **/.env
 **/.env.*
 !**/.env.example
+**/plex_settings.json
+
+# Tests and diffs
+server/tests/
+*.diff
 
 # Database and Data persistence
 **/*.db

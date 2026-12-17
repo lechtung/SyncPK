@@ -6,12 +6,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SyncPK Dashboard</title>
     <link rel="stylesheet" href="/style.css?v=1.12">
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <link href="/vendor/fontawesome/css/all.min.css" rel="stylesheet">
     <link rel="stylesheet" href="/vendor/pickr/nano.min.css">
     <script src="/vendor/pickr/pickr.min.js" defer></script>
     <script src="/app.js?v=1.12" defer></script>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="/vendor/inter.css" rel="stylesheet">
     <link href="/vendor/roboto.css" rel="stylesheet">
     <link href="/vendor/outfit.css" rel="stylesheet">
@@ -43,8 +41,7 @@
                 </div>
 
                 <!-- MOBILE MENU TOGGLE -->
-                <div class="mobile-menu-btn hidden-desktop" id="mobile-menu-btn"
-                    onclick="document.getElementById('header-right').classList.toggle('open')">
+                <div class="mobile-menu-btn hidden-desktop" id="mobile-menu-btn">
                     <i class="fas fa-bars"></i>
                 </div>
                 <!-- DAY SELECTOR STRIP -->
@@ -1408,7 +1405,7 @@
             <div style="margin-bottom: 20px;">
                 <h2 style="margin: 0; font-size: 2rem; color: #fff;">Sync<span class="logo-p">P</span><span
                         class="logo-k">K</span></h2>
-                <div style="color: #aaa; font-size: 0.9rem; margin-top: 5px;">v1.0.0</div>
+                <div id="about-version" style="color: #aaa; font-size: 0.9rem; margin-top: 5px;">v1.0.0</div>
             </div>
 
             <!-- Enlaces del Proyecto -->

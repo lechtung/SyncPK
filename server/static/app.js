@@ -249,6 +249,10 @@ async function loadUIConfig() {
             if (data.ui_show_daily_duration !== undefined) window.UI_SHOW_DAILY_DURATION = data.ui_show_daily_duration;
             if (data.ui_show_watch_time !== undefined) window.UI_SHOW_WATCH_TIME = data.ui_show_watch_time;
             if (data.ui_show_title !== undefined) window.UI_SHOW_TITLE = data.ui_show_title;
+            if (data.app_version) {
+                const verEl = document.getElementById('about-version');
+                if (verEl) verEl.textContent = 'v' + data.app_version;
+            }
         }
     } catch (e) {
         console.warn("Could not load UI config", e);
@@ -293,8 +297,7 @@ async function loadTranslations() {
 
 
 function setupEventListeners() {
-    document.getElementById('login-btn').addEventListener('click', doLogin);
-    document.getElementById('password-input').addEventListener('keypress', e => { if (e.key === 'Enter') doLogin(); });
+    // Login submission (click & Enter) is handled exclusively by #login-form onsubmit
 
     let searchTimeout;
     document.getElementById('search-input').addEventListener('input', e => {
@@ -588,15 +591,17 @@ function showDashboard() {
     reloadHistory();
     generateTimeline();
     connectWebSocket();
+    checkUpdates();
 }
 
 function populateYearFilter(years = []) {
     const menu = document.getElementById('dd-year-menu');
     if (!menu) return;
 
-    // Preserve the "All years" option using current language
+    // Preserve the "All years" option using current language and keep active selection
     let allText = currentLangData['filter_year_all'] || 'All';
-    menu.innerHTML = `<div class="c-dropdown-item selected" data-value="all" data-i18n="filter_year_all">${allText}</div>`;
+    const isAllSelected = !currentFilters.year || currentFilters.year === 'all';
+    menu.innerHTML = `<div class="c-dropdown-item${isAllSelected ? ' selected' : ''}" data-value="all" data-i18n="filter_year_all">${allText}</div>`;
 
     if (!years || years.length === 0) {
         const currentYear = new Date().getFullYear();
@@ -606,6 +611,7 @@ function populateYearFilter(years = []) {
     years.forEach(y => {
         let item = document.createElement('div');
         item.className = 'c-dropdown-item';
+        if (String(y) === String(currentFilters.year)) item.classList.add('selected');
         item.dataset.value = y;
         item.textContent = y;
         menu.appendChild(item);
@@ -1121,7 +1127,7 @@ async function openMediaDetailModal(item) {
         const showTmdbId = item.show_tmdb_id || item.tmdb_id;
         const season = item.season;
         const episode = item.episode;
-        if (!showTmdbId || !season || !episode) {
+        if (!showTmdbId || season === null || season === undefined || episode === null || episode === undefined) {
             _showModalError(currentLangData.media_detail_no_tmdb_ep || 'This episode has no associated TMDB data.');
             return;
         }
@@ -2037,20 +2043,25 @@ window.deleteItem = function (id, mediaType) {
             let res = await apiFetch(`/api/history/${id}?sync_remote=${syncRemote}&scope=${scopeVal}`, { method: 'DELETE' });
             let data = await res.json().catch(() => ({}));
             if (res.ok && (data.success === undefined || data.success === true)) {
-                let card = document.getElementById(`card-${id}`);
-                if (card) {
-                    let group = card.closest('.history-group');
-                    card.remove();
-                    if (group) {
-                        let grid = group.querySelector('.cards-grid');
-                        if (grid && grid.children.length === 0) {
-                            group.remove();
-                            if (typeof generateTimeline === 'function') generateTimeline();
-                        } else {
-                            updateGroupDuration(group);
+                if (scopeVal !== 'episode') {
+                    reloadHistory();
+                } else {
+                    let card = document.getElementById(`card-${id}`);
+                    if (card) {
+                        let group = card.closest('.history-group');
+                        card.remove();
+                        if (group) {
+                            let grid = group.querySelector('.cards-grid');
+                            if (grid && grid.children.length === 0) {
+                                group.remove();
+                                if (typeof generateTimeline === 'function') generateTimeline();
+                            } else {
+                                updateGroupDuration(group);
+                            }
                         }
                     }
                 }
+                loadStats();
                 updateOverlayResult('success', currentLangData.delete_success || 'Entry deleted successfully.', '');
                 hideOverlay(2000);
             } else {
@@ -2693,7 +2704,10 @@ function setupConfigModal() {
     const checkPasswords = () => {
         if (pwdInput.value) {
             repeatContainer.classList.remove('hidden');
-            if (repeatInput.value && pwdInput.value !== repeatInput.value) {
+            if (!repeatInput.value) {
+                pwdError.classList.add('hidden');
+                saveBtn.disabled = true;
+            } else if (pwdInput.value !== repeatInput.value) {
                 pwdError.classList.remove('hidden');
                 saveBtn.disabled = true;
             } else {
@@ -2854,7 +2868,7 @@ function setupConfigModal() {
                 document.getElementById('config-glass-blur').value = data.ui_glass_blur !== undefined ? data.ui_glass_blur : 10;
                 document.getElementById('val-blur').value = data.ui_glass_blur !== undefined ? data.ui_glass_blur : 10;
                 document.getElementById('config-fanart-opacity').value = data.fanart_mask_opacity !== undefined ? data.fanart_mask_opacity : 0.3;
-                document.getElementById('val-mask-opacity').innerText = data.fanart_mask_opacity !== undefined ? data.fanart_mask_opacity : 0.3;
+                document.getElementById('val-mask-opacity').value = data.fanart_mask_opacity !== undefined ? data.fanart_mask_opacity : 0.3;
                 document.getElementById('config-show-duration').checked = data.ui_show_duration !== false;
                 document.getElementById('config-show-daily-duration').checked = data.ui_show_daily_duration !== false;
                 document.getElementById('config-show-watch-time').checked = data.ui_show_watch_time !== false;
@@ -3124,6 +3138,17 @@ function setupConfigModal() {
     // Test External APIs in Settings Modal
     const setupApiTestBtn = (btnId, inputId, statusId, endpoint, successKey, failKey) => {
         const btn = document.getElementById(btnId);
+        const inpEl = document.getElementById(inputId);
+        if (inpEl) {
+            inpEl.addEventListener('input', () => {
+                const status = document.getElementById(statusId);
+                if (status) {
+                    status.style.display = 'none';
+                    status.innerHTML = '';
+                    status.className = 'test-feedback';
+                }
+            });
+        }
         if (!btn) return;
         btn.addEventListener('click', async () => {
             const input = document.getElementById(inputId);
@@ -3166,7 +3191,7 @@ function setupConfigModal() {
     const btnCleanCache = document.getElementById('btn-clean-cache');
     if (btnCleanCache) {
         btnCleanCache.addEventListener('click', async () => {
-            let msg = currentLangData.config_cache_confirm || "¿Estás seguro de que deseas eliminar todas las imágenes que ya no están asociadas a ninguna tarjeta de la base de datos?";
+            let msg = currentLangData.config_cache_confirm || "Are you sure you want to delete all images that are no longer associated with any card in the database?";
             let confirmed = await window.customConfirm(msg);
             if (!confirmed) return;
 
@@ -3175,7 +3200,7 @@ function setupConfigModal() {
                 let res = await apiFetch('/api/cache/clean', { method: 'POST' });
                 if (res.ok) {
                     let data = await res.json();
-                    let successTitle = (currentLangData.config_cache_success || "Caché limpiada con éxito. Archivos eliminados: ") + data.deleted;
+                    let successTitle = (currentLangData.config_cache_success || "Cache successfully cleaned. Files deleted: ") + data.deleted;
                     updateOverlayResult('success', successTitle);
                     hideOverlay(3000);
                 } else {
@@ -3195,7 +3220,6 @@ document.addEventListener('DOMContentLoaded', setupConfigModal);
 // --- FLOATING ACTION BUTTON & MANUAL ADD ---
 document.addEventListener('DOMContentLoaded', () => {
     initPickers();
-    checkUpdates();
 
     // --- Auto close mobile menu ---
     document.addEventListener("click", (e) => {
@@ -3348,7 +3372,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 div.innerHTML = `
                     <img src="${poster}" alt="poster">
                     <div>
-                        <div style="font-weight:bold; color:#fff;">${title} <span style="color:#aaa; font-size:0.8rem; font-weight:normal;">(${year})</span></div>
+                        <div style="font-weight:bold; color:#fff;">${escapeHTML(title)} <span style="color:#aaa; font-size:0.8rem; font-weight:normal;">(${year})</span></div>
                         <div style="color:var(--accent); font-size:0.8rem;">${type}</div>
                     </div>
                 `;
@@ -3499,9 +3523,9 @@ function toggleWebhooks() {
     const btnSpan = document.querySelector('#webhooks-toggle-btn span');
     content.classList.toggle('hidden');
     if (content.classList.contains('hidden')) {
-        btnSpan.textContent = 'Mostrar Webhooks';
+        btnSpan.textContent = currentLangData.show_webhooks || 'Show Webhooks';
     } else {
-        btnSpan.textContent = 'Ocultar Webhooks';
+        btnSpan.textContent = currentLangData.hide_webhooks || 'Hide Webhooks';
     }
 }
 
@@ -3546,8 +3570,7 @@ function initPickers() {
             i18n: {
                 'btn:save': currentLangData.btn_save || 'Save',
                 'btn:cancel': currentLangData.btn_cancel || 'Cancel',
-                'btn:clear': currentLangData.btn_clear || 'Clear',
-                'btn:clear': 'Limpiar'
+                'btn:clear': currentLangData.btn_clear || 'Clear'
             }
         });
 
@@ -3739,11 +3762,6 @@ function connectWebSocket() {
                         card.dataset.showTitle = item.show_title;
                         card.dataset.posterPath = item.poster_path;
                         card.dataset.fanartPath = item.fanart_path;
-
-                        // Si es la tarjeta seleccionada, actualizar el panel derecho
-                        if (card.classList.contains('active')) {
-                            updateDetailView(card);
-                        }
                     }
                 });
 
@@ -3772,36 +3790,6 @@ function connectWebSocket() {
     };
 }
 
-// Call on load
-document.addEventListener('DOMContentLoaded', () => {
-    initPickers();
-    checkUpdates();
-
-    // --- Auto close mobile menu ---
-    document.addEventListener("click", (e) => {
-        const headerRight = document.getElementById("header-right");
-        const mobileMenuBtn = document.getElementById("mobile-menu-btn");
-        if (headerRight && headerRight.classList.contains("open") && mobileMenuBtn) {
-            // Check if click was outside both the menu and the hamburger button
-            if (!headerRight.contains(e.target) && !mobileMenuBtn.contains(e.target)) {
-                headerRight.classList.remove("open");
-            }
-        }
-    });
-
-
-    // --- Mobile Menu Toggle ---
-    const mobileMenuBtn = document.getElementById("mobile-menu-btn");
-    if (mobileMenuBtn) {
-        mobileMenuBtn.addEventListener("click", () => {
-            const headerRight = document.getElementById("header-right");
-            if (headerRight) {
-                headerRight.classList.toggle("open");
-            }
-        });
-    }
-
-});
 window.copyWebhookUrl = function (inputId) {
     let el = document.getElementById(inputId);
     if (!el || !el.value) return;

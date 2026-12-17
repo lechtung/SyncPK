@@ -7,8 +7,6 @@
   <title>SyncPK Setup</title>
   <meta name="description" content="SyncPK initial configuration wizard." />
   <link rel="icon" href="/favicon.ico" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="/vendor/inter.css" rel="stylesheet">
   <link href="/vendor/fontawesome/css/all.min.css" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=1.12" />
@@ -384,7 +382,7 @@
             </div>
             <div class="c-dropdown-item" data-value="w92" data-i18n="quality_w92">92px (Min)</div>
             <div class="c-dropdown-item" data-value="w185" data-i18n="quality_w185">185px (Low)</div>
-            <div class="c-dropdown-item" data-value="w342" data-i18n="quality_w342">300px (Medium)</div>
+            <div class="c-dropdown-item" data-value="w300" data-i18n="quality_w300">300px (Medium)</div>
             <div class="c-dropdown-item" data-value="original" data-i18n="quality_original">Original (Max)</div>
           </div>
           <input type="hidden" id="fanart-quality-select" value="dynamic" />
@@ -572,11 +570,11 @@
         switch (state._step) {
           case 1: goNext(); break;
           case 2: validatePlexUrl(); break;
-          case 3: startPlexAuth(); break;
-          case 4:
-            const nxtBtn = document.getElementById('btn-plex-auth-next');
-            if (!nxtBtn.disabled) nxtBtn.click();
+          case 3:
+            if (state.plexToken) goNext();
+            else startPlexAuth();
             break;
+          case 4: goNext(); break;
           case 5:
             if (document.activeElement.id === 'pwd-input') {
               document.getElementById('pwd-confirm-input').focus();
@@ -599,6 +597,9 @@
     function updateStepIndicator() { document.getElementById('setup-step-indicator').textContent = t('setup_step_of', { cur: state._step, tot: TOTAL_STEPS }); }
 
     // --- TEST PLEX URL ---
+    let _plexVerifiedVal = null;
+    let _plexWarnedVal = null;
+
     async function testPlexUrl() {
       const input = document.getElementById('plex-url-input').value.trim();
       const msgBox = document.getElementById('plex-test-msg');
@@ -607,6 +608,7 @@
       msgBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + t('setup_test_checking');
 
       if (!input || (!input.startsWith('http://') && !input.startsWith('https://'))) {
+        _plexVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_plex_url_err');
         return;
@@ -620,23 +622,35 @@
         });
         const data = await res.json();
         if (data.success) {
+          _plexVerifiedVal = cleanUrl;
+          _plexWarnedVal = null;
           msgBox.className = 'test-feedback success';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_plex_success');
         } else {
+          _plexVerifiedVal = null;
           msgBox.className = 'test-feedback error';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_plex_fail') + ' (' + (data.status || data.error) + ')';
         }
       } catch (e) {
+        _plexVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error');
       }
     }
 
-    let _plexWarnedVal = null;
     async function validatePlexUrl() {
       const input = document.getElementById('plex-url-input').value.trim();
+      const cleanUrl = input.replace(/\/+$/, "");
+
+      // Already verified for this exact URL -> proceed immediately without re-checking
+      if (_plexVerifiedVal && _plexVerifiedVal === cleanUrl) {
+        state.plexUrl = cleanUrl;
+        goNext();
+        return;
+      }
+
       if (_plexWarnedVal === input) {
-        state.plexUrl = input;
+        state.plexUrl = cleanUrl || input;
         goNext();
         return;
       }
@@ -656,7 +670,6 @@
       msgBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + t('setup_test_checking');
 
       try {
-        const cleanUrl = input.replace(/\/+$/, "");
         const res = await fetch('/api/setup/test-plex', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -665,17 +678,20 @@
         const data = await res.json();
         if (data.success) {
           state.plexUrl = cleanUrl;
+          _plexVerifiedVal = cleanUrl;
           _plexWarnedVal = null;
           msgBox.className = 'test-feedback success';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_plex_success');
           setTimeout(goNext, 400);
         } else {
+          _plexVerifiedVal = null;
           msgBox.className = 'test-feedback error';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_plex_fail') + ' (' + (data.status || data.error) + ')<br><small data-i18n="setup_bypass_hint">Click Continue again to proceed anyway.</small>';
           _plexWarnedVal = input;
           applyI18n();
         }
       } catch (e) {
+        _plexVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error') + '<br><small data-i18n="setup_bypass_hint">Click Continue again to proceed anyway.</small>';
         _plexWarnedVal = input;
@@ -684,6 +700,9 @@
     }
 
     // --- TEST TMDB KEY ---
+    let _tmdbVerifiedVal = null;
+    let _tmdbWarnedVal = null;
+
     async function testTmdbKey() {
       const key = document.getElementById('tmdb-input').value.trim();
       const msgBox = document.getElementById('tmdb-test-msg');
@@ -692,6 +711,7 @@
       msgBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + t('setup_test_checking');
 
       if (!key) {
+        _tmdbVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_tmdb_err');
         return;
@@ -705,13 +725,17 @@
         const data = await res.json();
 
         if (data.success) {
+          _tmdbVerifiedVal = key;
+          _tmdbWarnedVal = null;
           msgBox.className = 'test-feedback success';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_tmdb_success');
         } else {
+          _tmdbVerifiedVal = null;
           msgBox.className = 'test-feedback error';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_tmdb_fail') + ' (' + (data.status || data.error) + ')';
         }
       } catch (e) {
+        _tmdbVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error');
       }
@@ -729,9 +753,16 @@
       e.classList.remove('visible'); state.password = p1; goNext();
     }
 
-    let _tmdbWarnedVal = null;
     async function validateTmdb() {
       const key = document.getElementById('tmdb-input').value.trim();
+
+      // Already verified for this exact TMDB key -> proceed immediately
+      if (_tmdbVerifiedVal && _tmdbVerifiedVal === key) {
+        state.tmdbKey = key;
+        goNext();
+        return;
+      }
+
       if (_tmdbWarnedVal === key) {
         state.tmdbKey = key;
         goNext();
@@ -762,17 +793,20 @@
 
         if (data.success) {
           state.tmdbKey = key;
+          _tmdbVerifiedVal = key;
           _tmdbWarnedVal = null;
           msgBox.className = 'test-feedback success';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_tmdb_success');
           setTimeout(goNext, 400);
         } else {
+          _tmdbVerifiedVal = null;
           msgBox.className = 'test-feedback error';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_tmdb_fail') + ' (' + (data.status || data.error) + ')<br><small data-i18n="setup_bypass_hint">Click Continue again to proceed anyway.</small>';
           _tmdbWarnedVal = key;
           applyI18n();
         }
       } catch (e) {
+        _tmdbVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error') + '<br><small data-i18n="setup_bypass_hint">Click Continue again to proceed anyway.</small>';
         _tmdbWarnedVal = key;
@@ -781,6 +815,9 @@
     }
 
     // --- TEST OMDB KEY ---
+    let _omdbVerifiedVal = null;
+    let _mdblistVerifiedVal = null;
+
     async function testOmdbKey() {
       const key = document.getElementById('omdb-input').value.trim();
       const msgBox = document.getElementById('omdb-test-msg');
@@ -789,6 +826,7 @@
       msgBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + t('setup_test_checking');
 
       if (!key) {
+        _omdbVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_omdb_fail');
         return false;
@@ -801,15 +839,18 @@
         });
         const data = await res.json();
         if (data.success) {
+          _omdbVerifiedVal = key;
           msgBox.className = 'test-feedback success';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_omdb_success');
           return true;
         } else {
+          _omdbVerifiedVal = null;
           msgBox.className = 'test-feedback error';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_omdb_fail') + ' (' + (data.status || data.error) + ')';
           return false;
         }
       } catch (e) {
+        _omdbVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error');
         return false;
@@ -825,6 +866,7 @@
       msgBox.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + t('setup_test_checking');
 
       if (!key) {
+        _mdblistVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_mdblist_fail');
         return false;
@@ -837,15 +879,18 @@
         });
         const data = await res.json();
         if (data.success) {
+          _mdblistVerifiedVal = key;
           msgBox.className = 'test-feedback success';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-check"></i> ' + t('setup_test_mdblist_success');
           return true;
         } else {
+          _mdblistVerifiedVal = null;
           msgBox.className = 'test-feedback error';
           msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_mdblist_fail') + ' (' + (data.status || data.error) + ')';
           return false;
         }
       } catch (e) {
+        _mdblistVerifiedVal = null;
         msgBox.className = 'test-feedback error';
         msgBox.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> ' + t('setup_test_error');
         return false;
@@ -865,27 +910,75 @@
       }
 
       let allValid = true;
+      let ranCheck = false;
+
       if (omdbKey) {
-        const ok = await testOmdbKey();
-        if (!ok) allValid = false;
+        if (_omdbVerifiedVal !== omdbKey) {
+          ranCheck = true;
+          const ok = await testOmdbKey();
+          if (!ok) allValid = false;
+        }
       } else {
         const m = document.getElementById('omdb-test-msg');
-        if (m) m.style.display = 'none';
+        if (m) { m.style.display = 'none'; m.innerHTML = ''; }
       }
 
       if (mdblistKey) {
-        const ok = await testMdblistKey();
-        if (!ok) allValid = false;
+        if (_mdblistVerifiedVal !== mdblistKey) {
+          ranCheck = true;
+          const ok = await testMdblistKey();
+          if (!ok) allValid = false;
+        }
       } else {
         const m = document.getElementById('mdblist-test-msg');
-        if (m) m.style.display = 'none';
+        if (m) { m.style.display = 'none'; m.innerHTML = ''; }
       }
 
       if (allValid) {
         state.omdbKey = omdbKey;
         state.mdblistKey = mdblistKey;
-        setTimeout(goNext, 1200);
+        if (ranCheck) setTimeout(goNext, 400);
+        else goNext();
       }
+    }
+
+    function initValidationListeners() {
+      const bindClear = (inputId, msgId, onEdit) => {
+        const inp = document.getElementById(inputId);
+        if (!inp) return;
+        inp.addEventListener('input', () => {
+          onEdit();
+          const box = document.getElementById(msgId);
+          if (box) {
+            box.style.display = 'none';
+            box.innerHTML = '';
+            box.className = 'test-feedback';
+          }
+        });
+      };
+
+      bindClear('plex-url-input', 'plex-test-msg', () => {
+        _plexVerifiedVal = null;
+        _plexWarnedVal = null;
+      });
+      bindClear('tmdb-input', 'tmdb-test-msg', () => {
+        _tmdbVerifiedVal = null;
+        _tmdbWarnedVal = null;
+      });
+      bindClear('omdb-input', 'omdb-test-msg', () => {
+        _omdbVerifiedVal = null;
+      });
+      bindClear('mdblist-input', 'mdblist-test-msg', () => {
+        _mdblistVerifiedVal = null;
+      });
+
+      ['pwd-input', 'pwd-confirm-input'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('input', () => {
+          const err = document.getElementById('pwd-error');
+          if (err) err.classList.remove('visible');
+        });
+      });
     }
 
     function togglePw(id, btn) {
@@ -987,8 +1080,8 @@
       const ov = document.getElementById('finish-overlay');
       ov.classList.add('active');
       document.getElementById('finish-status-icon').innerHTML = '<div class="spinner-premium" style="width:40px;height:40px;border-width:3px;margin:0;"></div>';
-      document.getElementById('finish-title').textContent = 'Finishing setup...';
-      document.getElementById('finish-msg').textContent = 'Writing configuration...';
+      document.getElementById('finish-title').textContent = t('import_title') || 'Finishing setup...';
+      document.getElementById('finish-msg').textContent = t('import_msg') || 'Writing configuration...';
       try {
         const res = await fetch('/api/setup', {
           method: 'POST',
@@ -1020,12 +1113,12 @@
         setTimeout(() => window.location.href = '/', 2500);
       } catch {
         document.getElementById('finish-status-icon').innerHTML = '<svg class="svg-anim" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52"><circle class="circle" cx="26" cy="26" r="25" stroke="#f85149"/><path class="cross" stroke="#f85149" d="M16 16 36 36 M36 16 16 36"/></svg>';
-        document.getElementById('finish-title').textContent = 'Error';
+        document.getElementById('finish-title').textContent = t('overlay_error') || 'Error';
         document.getElementById('finish-msg').textContent = t('setup_finish_error');
         setTimeout(() => ov.classList.remove('active'), 3500);
       }
     }
-    (function () { selectLang(detectBrowserLang()); updateProgress(1); updateStepIndicator(); initSetupDropdowns(); })();
+    (function () { selectLang(detectBrowserLang()); updateProgress(1); updateStepIndicator(); initSetupDropdowns(); initValidationListeners(); })();
   </script>
 </body>
 

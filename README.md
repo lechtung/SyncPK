@@ -323,6 +323,10 @@ sudo ufw allow from 192.168.0.0/16 to any port 8000 proto tcp
 
 > ⚠️ **Docker & UFW:** If you expose port `8000:8000` in Docker, it will **bypass UFW**. To strictly bind the server to localhost for a reverse proxy, use `127.0.0.1:8000:8000` in your compose file.
 
+> ⚠️ **First-run setup:** until the Web Setup Wizard is completed, anyone who can reach port 8000 can configure the server. Complete the wizard right after installing, and do not expose the port to untrusted networks before that.
+>
+> **Reverse proxy:** if you run SyncPK behind NGINX/Traefik/Cloudflare Tunnel, set `TRUST_PROXY=true` in `.env` so the login rate limit sees the real client IP. Leave it `false` otherwise.
+
 ---
 
 ## 💾 Backup & Restore

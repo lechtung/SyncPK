@@ -430,5 +430,22 @@
     "action_close": "关闭",
     "btn_clear": "清空",
     "media_detail_directed_by": "导演",
-    "media_detail_created_by": "创作者"
+    "media_detail_created_by": "创作者",
+    "overlay_error": "错误",
+    "untitled": "无标题",
+    "setup_ratings_title": "外部评分 API",
+    "setup_ratings_sub": "从 IMDb、Rotten Tomatoes 和 Metacritic 获取评分。这两项服务均为可选。",
+    "setup_omdb_label": "OMDB API 密钥（可选）",
+    "setup_omdb_hint": "在 omdbapi.com 获取免费的 OMDb API 密钥。",
+    "setup_mdblist_label": "MDBLIST API 密钥（可选）",
+    "setup_mdblist_hint": "在 mdblist.com 获取免费的 MDBList API 密钥。",
+    "setup_test_omdb_success": "OMDb API 密钥有效！",
+    "setup_test_omdb_fail": "OMDb API 密钥无效。",
+    "setup_test_mdblist_success": "MDBList API 密钥有效！",
+    "setup_test_mdblist_fail": "MDBList API 密钥无效。",
+    "setup_summary_omdb": "OMDb 密钥",
+    "setup_summary_mdblist": "MDBList 密钥",
+    "setup_summary_not_configured": "未配置",
+    "config_omdb_api_label": "OMDb API 密钥（可选）：",
+    "config_mdblist_api_label": "MDBList API 密钥（可选）："
 }
