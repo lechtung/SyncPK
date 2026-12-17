@@ -1,5 +1,9 @@
 # Plan Integral: Ficha y Panel de Detalle Multimedia (SyncPK)
 
+> **Estado de la arquitectura (Decisión final):**
+> - **Implementado:** Panel de detalle cinematográfico (Película, Serie, Temporadas y Episodios) con llamadas **paralelizadas** en backend, **caché ligera en memoria RAM** (TTL 15 min TMDB / 30 min puntuaciones, sin tablas ni disco) y **carga progresiva de puntuaciones externas** opcionales (OMDb/MDBList) para abrir la ficha al instante con TMDB.
+> - **Descartado:** La caché persistente en base de datos (`tmdb_meta`) y la caché local de *stills* en disco se han **descartado deliberadamente por ser innecesarias en un ámbito local / self-hosted de un único usuario** (ver Sección 3).
+
 Este documento define la arquitectura, diseño de interfaz y modelo de datos para sustituir los enlaces externos a TMDB por un **Panel de Detalle Cinemático Integrado** dentro de SyncPK, abarcando **Películas**, **Series** y **Episodios**, con soporte multi-proveedor de puntuaciones (*TMDB, IMDb, Rotten Tomatoes, Metacritic*).
 
 ---
@@ -146,7 +150,16 @@ La interfaz mantendrá una **jerarquía visual unificada** en los tres casos: Ca
 
 ---
 
-## 3. Arquitectura de Almacenamiento: Descarga por Temporada y Filas Individuales
+## 3. Arquitectura de Almacenamiento: Caché en BD (DESCARTADA)
+
+> **Decisión arquitectónica:** Finalmente **se descarta implementar la tabla `tmdb_meta` y la caché persistente en SQLite** (así como la carpeta `data/cache/stills`), ya que resulta innecesaria y sobredimensionada para un entorno local / self-hosted de un único usuario:
+> - **Cuotas sobradas:** TMDB no impone límite diario y OMDb/MDBList ofrecen ~1.000 peticiones/día, muy por encima del uso real al abrir fichas manualmente.
+> - **Datos siempre frescos:** Consultando en directo (`/api/media/details_live`, `/api/media/episode_details`, `/api/media/season_details`, `/api/media/show_seasons`) se evitan problemas de datos caducados, TTLs diferenciados (24h vs 90d), invalidación por cambio de idioma y mantenimiento extra en SQLite/disco.
+> - **Rol exclusivo de OMDb / MDBList:** Con TMDB se obtiene el 100 % de la ficha (títulos, sinopsis, reparto, créditos, edades, temporadas, episodios, imágenes y nota TMDB). OMDb y MDBList son completamente opcionales y **solo aportan las puntuaciones externas** (IMDb, Rotten Tomatoes y Metacritic).
+>
+> *(Se conserva a continuación el diseño original de caché únicamente como referencia histórica por si en el futuro el proyecto escalara a un entorno multiusuario.)*
+
+### 3.0. Diseño original (no implementado)
 
 Para resolver de forma brillante el debate entre coste de llamadas y granularidad:
 

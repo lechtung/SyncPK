@@ -5,8 +5,8 @@ import sqlite3
 from types import SimpleNamespace
 
 
-def _db_rows(main_mod):
-    conn = main_mod.get_db_connection()
+def _db_rows(db_mod):
+    conn = db_mod.get_db_connection()
     conn.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in conn.execute("SELECT * FROM watch_history ORDER BY id ASC").fetchall()]
@@ -14,8 +14,8 @@ def _db_rows(main_mod):
         conn.close()
 
 
-def _deleted_rows(main_mod):
-    conn = main_mod.get_db_connection()
+def _deleted_rows(db_mod):
+    conn = db_mod.get_db_connection()
     conn.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in conn.execute("SELECT * FROM deleted_history ORDER BY id ASC").fetchall()]
@@ -24,7 +24,9 @@ def _deleted_rows(main_mod):
 
 
 def test_kodi_live_today_inserts_and_scrobbles_without_surgery(server_env, monkeypatch):
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
     client = server_env["client"]
     token = server_env["token"]
 
@@ -32,21 +34,22 @@ def test_kodi_live_today_inserts_and_scrobbles_without_surgery(server_env, monke
     surgery_calls = []
 
     monkeypatch.setattr(
-        m, "match_movie",
+        px, "match_movie",
         lambda *a, **kw: {
             "ratingKey": "rk_101", "guid": "plex://movie/abc101",
             "title": "Inception", "year": 2010, "viewCount": 0, "duration": 8880000
         }
     )
+    monkeypatch.setattr(px, "get_plex_items_map", lambda *a, **kw: ([], []))
     monkeypatch.setattr(
-        m.requests, "get",
+        sy.requests, "get",
         lambda url, **kw: (
             scrobbled_keys.append(url),
             SimpleNamespace(status_code=200, text="OK", json=lambda: {"MediaContainer": {"Directory": []}}),
         )[1]
     )
     monkeypatch.setattr(
-        m, "_enqueue_kodi_plex_surgery",
+        sy, "_enqueue_kodi_plex_surgery",
         lambda *a, **kw: surgery_calls.append((a, kw))
     )
 
@@ -67,41 +70,43 @@ def test_kodi_live_today_inserts_and_scrobbles_without_surgery(server_env, monke
     resp = client.post(f"/webhook/kodi?token={token}", json=payload)
     assert resp.status_code == 200
 
-    rows = _db_rows(m)
+    rows = _db_rows(db)
     assert len(rows) == 1
     assert rows[0]["title"] == "Inception"
     assert rows[0]["tmdb_id"] == "27205"
     assert rows[0]["imdb_id"] == "tt1375666"
-    # Stored in minutes (8880 seconds == 148 minutes)
     assert rows[0]["duration"] == 148
     assert any("key=rk_101" in u for u in scrobbled_keys)
     assert surgery_calls == []
 
 
 def test_kodi_historical_date_enqueues_plex_date_surgery(server_env, monkeypatch):
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
     client = server_env["client"]
     token = server_env["token"]
 
     scrobbled_keys = []
     surgery_calls = []
 
+    monkeypatch.setattr(px, "get_plex_items_map", lambda *a, **kw: ([], []))
     monkeypatch.setattr(
-        m, "match_movie",
+        px, "match_movie",
         lambda *a, **kw: {
             "ratingKey": "rk_202", "guid": "plex://movie/abc202",
             "title": "Interstellar", "year": 2014, "viewCount": 0, "duration": 10140000
         }
     )
     monkeypatch.setattr(
-        m.requests, "get",
+        sy.requests, "get",
         lambda url, **kw: (
             scrobbled_keys.append(url),
             SimpleNamespace(status_code=200, text="OK", json=lambda: {"MediaContainer": {"Directory": []}}),
         )[1]
     )
     monkeypatch.setattr(
-        m, "_enqueue_kodi_plex_surgery",
+        sy, "_enqueue_kodi_plex_surgery",
         lambda title, watched_at, plex_guid, plex_rating_key, is_rewatch=False: surgery_calls.append(
             {"title": title, "watched_at": watched_at, "plex_guid": plex_guid, "rk": plex_rating_key, "rewatch": is_rewatch}
         )
@@ -123,10 +128,9 @@ def test_kodi_historical_date_enqueues_plex_date_surgery(server_env, monkeypatch
     resp = client.post(f"/webhook/kodi/bulk?token={token}", json=payload)
     assert resp.status_code == 200
 
-    rows = _db_rows(m)
+    rows = _db_rows(db)
     assert len(rows) == 1
     assert rows[0]["watched_at"] == hist_date
-    # Historical date must NOT use direct local scrobble with today's date; it enqueues surgery
     assert scrobbled_keys == []
     assert len(surgery_calls) == 1
     assert surgery_calls[0]["watched_at"] == hist_date
@@ -135,12 +139,15 @@ def test_kodi_historical_date_enqueues_plex_date_surgery(server_env, monkeypatch
 
 
 def test_kodi_rewatch_other_day_inserts_second_row_same_day_updates(server_env, monkeypatch):
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
     client = server_env["client"]
     token = server_env["token"]
 
-    monkeypatch.setattr(m, "match_movie", lambda *a, **kw: None)
-    monkeypatch.setattr(m, "_enqueue_kodi_plex_surgery", lambda *a, **kw: None)
+    monkeypatch.setattr(px, "get_plex_items_map", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(px, "match_movie", lambda *a, **kw: None)
+    monkeypatch.setattr(sy, "_enqueue_kodi_plex_surgery", lambda *a, **kw: None)
 
     base_meta = {
         "type": "movie",
@@ -150,45 +157,43 @@ def test_kodi_rewatch_other_day_inserts_second_row_same_day_updates(server_env, 
         "unique_ids": {"tmdb": "603"},
     }
 
-    # Day 1 live watch -> insert row 1
     r1 = client.post(
         f"/webhook/kodi?token={token}",
         json={"event": "media.scrobble", "Metadata": {**base_meta, "watched_at": "2024-01-10T10:00:00Z"}},
     )
     assert r1.status_code == 200
-    assert len(_db_rows(m)) == 1
+    assert len(_db_rows(db)) == 1
 
-    # Same day live watch -> update row 1 (no duplicate)
     r2 = client.post(
         f"/webhook/kodi?token={token}",
         json={"event": "media.scrobble", "Metadata": {**base_meta, "watched_at": "2024-01-10T22:00:00Z"}},
     )
     assert r2.status_code == 200
-    assert len(_db_rows(m)) == 1
+    assert len(_db_rows(db)) == 1
 
-    # Different day live watch -> re-watch (row 2)
     r3 = client.post(
         f"/webhook/kodi?token={token}",
         json={"event": "media.scrobble", "Metadata": {**base_meta, "watched_at": "2024-06-15T21:00:00Z"}},
     )
     assert r3.status_code == 200
-    assert len(_db_rows(m)) == 2
+    assert len(_db_rows(db)) == 2
 
-    # Bulk push on another day -> updates existing, never creates a 3rd row
     r4 = client.post(
         f"/webhook/kodi/bulk?token={token}",
         json=[{"event": "media.scrobble", "Metadata": {**base_meta, "watched_at": "2024-07-01T18:00:00Z"}}],
     )
     assert r4.status_code == 200
-    assert len(_db_rows(m)) == 2
+    assert len(_db_rows(db)) == 2
 
 
 def test_kodi_bulk_missing_lastplayed_uses_today(server_env, monkeypatch):
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
     client = server_env["client"]
     token = server_env["token"]
 
-    monkeypatch.setattr(m, "match_movie", lambda *a, **kw: None)
+    monkeypatch.setattr(px, "get_plex_items_map", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(px, "match_movie", lambda *a, **kw: None)
 
     today_prefix = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     resp = client.post(
@@ -204,15 +209,16 @@ def test_kodi_bulk_missing_lastplayed_uses_today(server_env, monkeypatch):
         }],
     )
     assert resp.status_code == 200
-    rows = _db_rows(m)
+    rows = _db_rows(db)
     assert len(rows) == 1
     assert rows[0]["watched_at"].startswith(today_prefix)
 
 
 def test_plex_rewatch_no_duplicate_on_repeated_sync(server_env):
     """Regression test for bug 4d: re-watching on day 2 then re-processing day 2 must NOT create row 3."""
-    m = server_env["main"]
-    conn = m.get_db_connection()
+    db = server_env["db"]
+    sy = server_env["sync"]
+    conn = db.get_db_connection()
     try:
         cur = conn.cursor()
         p_day1 = {
@@ -238,29 +244,29 @@ def test_plex_rewatch_no_duplicate_on_repeated_sync(server_env):
             },
         }
 
-        m.process_plex_payload(p_day1, cur, is_bulk=False)
-        m.process_plex_payload(p_day2, cur, is_bulk=False)
-        # Re-process day 2 again (e.g., push_recent_to_db overlap window)
-        m.process_plex_payload(p_day2, cur, is_bulk=False)
+        sy.process_plex_payload(p_day1, cur, is_bulk=False)
+        sy.process_plex_payload(p_day2, cur, is_bulk=False)
+        sy.process_plex_payload(p_day2, cur, is_bulk=False)
         conn.commit()
     finally:
         conn.close()
 
-    rows = _db_rows(m)
+    rows = _db_rows(db)
     assert len(rows) == 2
     assert sorted(r["watched_at"][:10] for r in rows) == ["2024-01-01", "2024-03-05"]
 
 
 def test_kodi_unwatch_deletes_only_matching_show_episode(server_env, monkeypatch):
     """Regression test for C1: two shows with S01E01 'Pilot'; unwatch must delete only Show B."""
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
     client = server_env["client"]
     token = server_env["token"]
 
     unscrobbled = []
-    monkeypatch.setattr(m, "unscrobble_plex", lambda item: unscrobbled.append(item))
+    monkeypatch.setattr(px, "unscrobble_plex", lambda item: unscrobbled.append(item))
 
-    conn = m.get_db_connection()
+    conn = db.get_db_connection()
     try:
         conn.execute(
             """INSERT INTO watch_history
@@ -295,25 +301,26 @@ def test_kodi_unwatch_deletes_only_matching_show_episode(server_env, monkeypatch
     assert resp.status_code == 200
     assert resp.json()["status"] == "success"
 
-    remaining = _db_rows(m)
+    remaining = _db_rows(db)
     assert len(remaining) == 1
     assert remaining[0]["show_title"] == "Show A"
     assert len(unscrobbled) == 1
     assert unscrobbled[0]["show_title"] == "Show B"
 
-    tombstones = _deleted_rows(m)
+    tombstones = _deleted_rows(db)
     assert len(tombstones) == 1
     assert tombstones[0]["show_title"] == "Show B"
 
 
 def test_delete_and_multi_kodi_tombstone_ack_flow(server_env, monkeypatch):
     """Multi-Kodi: tombstone is delivered independently to kodi_A and kodi_B until each ACKs."""
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
     client = server_env["client"]
     token = server_env["token"]
     headers = server_env["auth_headers"]
 
-    conn = m.get_db_connection()
+    conn = db.get_db_connection()
     try:
         cur = conn.cursor()
         cur.execute(
@@ -326,33 +333,29 @@ def test_delete_and_multi_kodi_tombstone_ack_flow(server_env, monkeypatch):
     finally:
         conn.close()
 
-    monkeypatch.setattr(m, "unscrobble_plex", lambda item: True)
+    monkeypatch.setattr(px, "unscrobble_plex", lambda item: True)
 
     del_resp = client.delete(f"/api/history/{item_id}?sync_remote=true&scope=episode", headers=headers)
     assert del_resp.status_code == 200
     assert del_resp.json()["success"] is True
 
-    # Both Kodi clients see the deleted tombstone
     pull_a1 = client.get(f"/sync/all-items?client=kodi&client_id=kodi_A&token={token}").json()
     pull_b1 = client.get(f"/sync/all-items?client=kodi&client_id=kodi_B&token={token}").json()
     assert len(pull_a1["deleted_movies"]) == 1
     assert len(pull_b1["deleted_movies"]) == 1
     tombstone_id = pull_a1["deleted_movies"][0]["id"]
 
-    # kodi_A confirms the deletion
     ack_a = client.post(
         f"/sync/confirm-kodi?token={token}",
         json={"client_id": "kodi_A", "ids": [tombstone_id]},
     )
     assert ack_a.status_code == 200
 
-    # kodi_A no longer sees it; kodi_B still sees it
     pull_a2 = client.get(f"/sync/all-items?client=kodi&client_id=kodi_A&token={token}").json()
     pull_b2 = client.get(f"/sync/all-items?client=kodi&client_id=kodi_B&token={token}").json()
     assert pull_a2["deleted_movies"] == []
     assert len(pull_b2["deleted_movies"]) == 1
 
-    # kodi_B confirms too -> neither sees it
     ack_b = client.post(
         f"/sync/confirm-kodi?token={token}",
         json={"client_id": "kodi_B", "ids": [tombstone_id]},
@@ -364,22 +367,23 @@ def test_delete_and_multi_kodi_tombstone_ack_flow(server_env, monkeypatch):
 
 def test_manual_add_sets_created_at_for_incremental_kodi_pull(server_env, monkeypatch):
     """Regression test for E1: manual_add must fill created_at so incremental Kodi pulls see it."""
-    m = server_env["main"]
+    db = server_env["db"]
+    md = server_env["metadata"]
+    rh = server_env["routes_history"]
     client = server_env["client"]
     token = server_env["token"]
     headers = server_env["auth_headers"]
 
     monkeypatch.setattr(
-        m,
+        md,
         "tmdb_get",
         lambda url, **kw: SimpleNamespace(
             status_code=200,
             json=lambda: {"title": "Fight Club", "release_date": "1999-10-15", "runtime": 139},
         ),
     )
-
     monkeypatch.setattr(
-        m.requests,
+        rh.requests,
         "get",
         lambda url, **kw: SimpleNamespace(status_code=200, json=lambda: {"MediaContainer": {}}),
     )
@@ -401,7 +405,7 @@ def test_manual_add_sets_created_at_for_incremental_kodi_pull(server_env, monkey
     assert resp.status_code == 200
     assert resp.json()["status"] == "success"
 
-    rows = _db_rows(m)
+    rows = _db_rows(db)
     assert len(rows) == 1
     assert rows[0]["created_at"] is not None
 
@@ -412,66 +416,67 @@ def test_manual_add_sets_created_at_for_incremental_kodi_pull(server_env, monkey
 
 def test_run_sync_preserves_last_sync_date_when_plex_unreachable(server_env, monkeypatch):
     """Regression test for D1/D3: Plex outage during push_recent_to_db must NOT advance last_sync_date."""
-    m = server_env["main"]
+    cfg = server_env["config"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
     original_ts = "2025-01-01T10:00:00Z"
-    m.save_settings({"last_sync_date": original_ts})
+    cfg.save_settings({"last_sync_date": original_ts})
 
-    monkeypatch.setattr(m, "get_my_plex_account_id", lambda: "1")
+    monkeypatch.setattr(px, "get_my_plex_account_id", lambda: "1")
 
     def _boom(*args, **kwargs):
-        raise m.requests.exceptions.ConnectionError("Plex unreachable")
+        raise sy.requests.exceptions.ConnectionError("Plex unreachable")
 
-    monkeypatch.setattr(m.requests, "get", _boom)
+    monkeypatch.setattr(sy.requests, "get", _boom)
 
-    ok = m.run_sync()
+    ok = sy.run_sync()
     assert ok is False
-    assert m.load_settings()["last_sync_date"] == original_ts
+    assert cfg.load_settings()["last_sync_date"] == original_ts
 
 
 def test_run_sync_advances_last_sync_date_when_plex_succeeds(server_env, monkeypatch):
-    m = server_env["main"]
+    cfg = server_env["config"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
     original_ts = "2025-01-01T10:00:00Z"
-    m.save_settings({"last_sync_date": original_ts})
+    cfg.save_settings({"last_sync_date": original_ts})
 
-    monkeypatch.setattr(m, "get_my_plex_account_id", lambda: "1")
+    monkeypatch.setattr(px, "get_my_plex_account_id", lambda: "1")
     monkeypatch.setattr(
-        m.requests, "get",
+        sy.requests, "get",
         lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: {"MediaContainer": {"Metadata": []}})
     )
 
-    ok = m.run_sync()
+    ok = sy.run_sync()
     assert ok is True
-    assert m.load_settings()["last_sync_date"] != original_ts
+    assert cfg.load_settings()["last_sync_date"] != original_ts
 
 
 def test_restore_config_preserves_credentials_and_tokens(server_env):
     """Regression test for C3: restore_config must preserve hashes/tokens/TRUST_PROXY."""
-    m = server_env["main"]
+    cfg = server_env["config"]
     client = server_env["client"]
     headers = server_env["auth_headers"]
 
-    # Modify a non-credential setting and TRUST_PROXY=true in .env
-    with open(m.ENV_PATH, "r", encoding="utf-8") as f:
+    with open(cfg.ENV_PATH, "r", encoding="utf-8") as f:
         text = f.read()
     text = text.replace("FANART_MASK_OPACITY=0.3", "FANART_MASK_OPACITY=0.9").replace(
         "TRUST_PROXY=false", "TRUST_PROXY=true"
     )
-    with open(m.ENV_PATH, "w", encoding="utf-8", newline="\n") as f:
+    with open(cfg.ENV_PATH, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    m.reload_settings()
-    assert m.TRUST_PROXY is True
+    cfg.reload_settings()
+    assert cfg.TRUST_PROXY is True
 
     resp = client.post("/api/config/restore", headers=headers)
     assert resp.status_code == 200
     assert resp.json()["status"] == "success"
 
-    # Credentials & TRUST_PROXY preserved, appearance reset to default 0.3
-    assert m.PLEX_TOKEN == "plex_secret_token_999"
-    assert m.TMDB_API_KEY == "tmdb_secret_key_888"
-    assert m.TRUST_PROXY is True
-    assert str(m.FANART_MASK_OPACITY) == "0.3"
+    assert cfg.PLEX_TOKEN == "plex_secret_token_999"
+    assert cfg.TMDB_API_KEY == "tmdb_secret_key_888"
+    assert cfg.TRUST_PROXY is True
+    assert str(cfg.FANART_MASK_OPACITY) == "0.3"
 
-    # Login still works with original password after restore
     login_resp = client.post("/api/login", json={"password": server_env["password"]})
     assert login_resp.status_code == 200
     assert login_resp.json()["success"] is True
@@ -479,26 +484,25 @@ def test_restore_config_preserves_credentials_and_tokens(server_env):
 
 def test_plex_webhook_http_movie_episode_and_ignored_events(server_env, monkeypatch):
     """Real HTTP POST /webhook/plex (multipart/form-data) for movie, episode, and non-scrobble events."""
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
     client = server_env["client"]
     token = server_env["token"]
 
     monkeypatch.setattr(
-        m,
+        px,
         "get_show_ids_from_plex",
         lambda gp_key: ("tt0903747", "1396", "81189"),
     )
 
-    # 1. media.play must be ignored (only media.scrobble registers a watch)
     play_payload = {
         "event": "media.play",
         "Metadata": {"type": "movie", "title": "Should Ignore", "guid": "plex://movie/ign1"},
     }
     r_play = client.post(f"/webhook/plex?token={token}", data={"payload": json.dumps(play_payload)})
     assert r_play.status_code == 200
-    assert _db_rows(m) == []
+    assert _db_rows(db) == []
 
-    # 2. media.scrobble for a movie
     movie_payload = {
         "event": "media.scrobble",
         "Metadata": {
@@ -513,7 +517,6 @@ def test_plex_webhook_http_movie_episode_and_ignored_events(server_env, monkeypa
     r_mov = client.post(f"/webhook/plex?token={token}", data={"payload": json.dumps(movie_payload)})
     assert r_mov.status_code == 200
 
-    # 3. media.scrobble for an episode
     ep_payload = {
         "event": "media.scrobble",
         "Metadata": {
@@ -532,7 +535,7 @@ def test_plex_webhook_http_movie_episode_and_ignored_events(server_env, monkeypa
     r_ep = client.post(f"/webhook/plex?token={token}", data={"payload": json.dumps(ep_payload)})
     assert r_ep.status_code == 200
 
-    rows = _db_rows(m)
+    rows = _db_rows(db)
     assert len(rows) == 2
 
     mov = rows[0]
@@ -558,7 +561,7 @@ def test_plex_webhook_http_movie_episode_and_ignored_events(server_env, monkeypa
 
 def test_plex_webhook_http_rewatch_and_same_day_dedup(server_env):
     """HTTP /webhook/plex re-watch on another day inserts row 2; same day updates without duplicate."""
-    m = server_env["main"]
+    db = server_env["db"]
     client = server_env["client"]
     token = server_env["token"]
 
@@ -573,40 +576,35 @@ def test_plex_webhook_http_rewatch_and_same_day_dedup(server_env):
         },
     }
 
-    # Watch day 1
     p1 = {"event": "media.scrobble", "Metadata": {**base["Metadata"], "watched_at": "2024-02-10T18:00:00Z"}}
     assert client.post(f"/webhook/plex?token={token}", data={"payload": json.dumps(p1)}).status_code == 200
-    assert len(_db_rows(m)) == 1
+    assert len(_db_rows(db)) == 1
 
-    # Duplicate webhook same day -> stays 1 row
     p1_dup = {"event": "media.scrobble", "Metadata": {**base["Metadata"], "watched_at": "2024-02-10T23:00:00Z"}}
     assert client.post(f"/webhook/plex?token={token}", data={"payload": json.dumps(p1_dup)}).status_code == 200
-    assert len(_db_rows(m)) == 1
+    assert len(_db_rows(db)) == 1
 
-    # Re-watch on another day -> inserts row 2
     p2 = {"event": "media.scrobble", "Metadata": {**base["Metadata"], "watched_at": "2024-09-20T20:00:00Z"}}
     assert client.post(f"/webhook/plex?token={token}", data={"payload": json.dumps(p2)}).status_code == 200
-    assert len(_db_rows(m)) == 2
+    assert len(_db_rows(db)) == 2
 
-    # Repeated webhook for day 2 -> stays 2 rows
     assert client.post(f"/webhook/plex?token={token}", data={"payload": json.dumps(p2)}).status_code == 200
-    assert len(_db_rows(m)) == 2
+    assert len(_db_rows(db)) == 2
 
 
 def test_kodi_webhook_http_live_episode_inserts_and_scrobbles(server_env, monkeypatch):
     """Live Kodi episode watch registers episode metadata, duration in minutes, and scrobbles Plex."""
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
     client = server_env["client"]
     token = server_env["token"]
 
     scrobbled_urls = []
     surgery_calls = []
 
-    monkeypatch.setattr(
-        m,
-        "match_show",
-        lambda *a, **kw: {"ratingKey": "show_rk_1", "guid": "plex://show/sh1", "title": "Severance", "year": 2022},
-    )
+    monkeypatch.setattr(px, "get_plex_items_map", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(px, "match_show", lambda *a, **kw: "show_rk_1")
 
     def _fake_get(url, **kw):
         scrobbled_urls.append(url)
@@ -624,8 +622,8 @@ def test_kodi_webhook_http_live_episode_inserts_and_scrobbles(server_env, monkey
             )
         return SimpleNamespace(status_code=200, text="OK", json=lambda: {"MediaContainer": {"Directory": []}})
 
-    monkeypatch.setattr(m.requests, "get", _fake_get)
-    monkeypatch.setattr(m, "_enqueue_kodi_plex_surgery", lambda *a, **kw: surgery_calls.append((a, kw)))
+    monkeypatch.setattr(sy.requests, "get", _fake_get)
+    monkeypatch.setattr(sy, "_enqueue_kodi_plex_surgery", lambda *a, **kw: surgery_calls.append((a, kw)))
 
     today_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT15:00:00Z")
     payload = {
@@ -648,7 +646,7 @@ def test_kodi_webhook_http_live_episode_inserts_and_scrobbles(server_env, monkey
     resp = client.post(f"/webhook/kodi?token={token}", json=payload)
     assert resp.status_code == 200
 
-    rows = _db_rows(m)
+    rows = _db_rows(db)
     assert len(rows) == 1
     assert rows[0]["media_type"] == "episode"
     assert rows[0]["show_title"] == "Severance"
@@ -662,12 +660,13 @@ def test_kodi_webhook_http_live_episode_inserts_and_scrobbles(server_env, monkey
 
 def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatch):
     """Realistic Kodi initial bulk push with movies, episodes, existing item, historical dates, and missing date."""
-    m = server_env["main"]
+    db = server_env["db"]
+    px = server_env["plex"]
+    sy = server_env["sync"]
     client = server_env["client"]
     token = server_env["token"]
 
-    # Pre-seed 1 movie that already exists in SyncPK from Plex
-    conn = m.get_db_connection()
+    conn = db.get_db_connection()
     try:
         conn.execute(
             """INSERT INTO watch_history
@@ -679,8 +678,9 @@ def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatc
         conn.close()
 
     surgery_calls = []
+    monkeypatch.setattr(px, "get_plex_items_map", lambda *a, **kw: ([], []))
     monkeypatch.setattr(
-        m,
+        px,
         "match_movie",
         lambda movie_data, plex_movies, tmdb_id=None, **kw: (
             {"ratingKey": "rk_hist", "guid": "plex://movie/hist", "viewCount": 0}
@@ -689,16 +689,14 @@ def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatc
         ),
     )
     monkeypatch.setattr(
-        m,
+        px,
         "match_show",
         lambda show_data, plex_shows, show_tmdb_id=None, **kw: (
-            {"ratingKey": "sh_1", "guid": "plex://show/sh1"}
-            if show_data.get("show", {}).get("title") == "Dark"
-            else None
+            "sh_1" if show_data.get("show", {}).get("title") == "Dark" else None
         ),
     )
     monkeypatch.setattr(
-        m.requests,
+        sy.requests,
         "get",
         lambda url, **kw: SimpleNamespace(
             status_code=200,
@@ -714,7 +712,7 @@ def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatc
         ),
     )
     monkeypatch.setattr(
-        m,
+        sy,
         "_enqueue_kodi_plex_surgery",
         lambda title, watched_at, plex_guid, plex_rating_key, is_rewatch=False: surgery_calls.append(
             (title, watched_at, plex_guid, plex_rating_key)
@@ -765,8 +763,8 @@ def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatc
     assert resp.status_code == 200
     assert resp.json()["processed"] == 5
 
-    rows = _db_rows(m)
-    assert len(rows) == 5  # Existing Movie updated, 4 new inserted (no duplicate)
+    rows = _db_rows(db)
+    assert len(rows) == 5
     by_title = {r["title"]: r for r in rows}
     assert str(by_title["Existing Movie"]["kodi_id"]) == "1"
     assert by_title["Historical Movie"]["watched_at"] == "2022-03-15T20:00:00Z"
@@ -776,6 +774,5 @@ def test_kodi_bulk_initial_load_mixed_movies_and_episodes(server_env, monkeypatc
     assert by_title["Secrets"]["season"] == 1 and by_title["Secrets"]["episode"] == 1
     assert by_title["Lies"]["season"] == 1 and by_title["Lies"]["episode"] == 2
 
-    # Surgery queued for the 3 historical items found in Plex
     queued_dates = {c[1] for c in surgery_calls}
     assert queued_dates == {"2022-03-15T20:00:00Z", "2023-08-01T21:00:00Z", "2023-08-02T21:00:00Z"}

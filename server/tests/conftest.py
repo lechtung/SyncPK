@@ -13,7 +13,7 @@ SERVER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if SERVER_DIR not in sys.path:
     sys.path.insert(0, SERVER_DIR)
 
-# Isolated temporary DATA_DIR created BEFORE importing main.py so tests NEVER
+# Isolated temporary DATA_DIR created BEFORE importing server modules so tests NEVER
 # touch the user's real sync.db, .env, plex_settings.json or syncpk.log.
 _TEST_DATA_DIR = tempfile.mkdtemp(prefix="syncpk_pytest_")
 os.environ["DATA_DIR"] = _TEST_DATA_DIR
@@ -74,16 +74,26 @@ DELETED_HISTORY_RETENTION_DAYS=1095
 
 _write_test_env(_TEST_DATA_DIR)
 
-# Import main.py while preserving pytest's stdout/stderr capture objects
+# Import server modules while preserving pytest's stdout/stderr capture objects
 _orig_stdout, _orig_stderr = sys.stdout, sys.stderr
+import auth as server_auth  # noqa: E402
+import config as server_config  # noqa: E402
+import db as server_db  # noqa: E402
 import main as server_main  # noqa: E402
+import metadata as server_metadata  # noqa: E402
+import plex as server_plex  # noqa: E402
+import sync as server_sync  # noqa: E402
+from routes import config as routes_config  # noqa: E402
+from routes import history as routes_history  # noqa: E402
+from routes import setup as routes_setup  # noqa: E402
+from routes import webhooks as routes_webhooks  # noqa: E402
+
 sys.stdout, sys.stderr = _orig_stdout, _orig_stderr
 
 from fastapi.testclient import TestClient  # noqa: E402
 
 
 def pytest_sessionfinish(session, exitstatus):
-    # Close file handlers pointing into _TEST_DATA_DIR before removing temp dir (Windows)
     root_logger = logging.getLogger()
     for handler in list(root_logger.handlers):
         try:
@@ -98,28 +108,29 @@ def pytest_sessionfinish(session, exitstatus):
 def server_env(monkeypatch):
     """Provides a clean, isolated DB, .env, settings, and TestClient for every test."""
     _write_test_env(_TEST_DATA_DIR, trust_proxy=False)
-    server_main.reload_settings()
+    server_config.reload_settings()
 
-    # Reset DB tables completely
-    if os.path.exists(server_main.DB_PATH):
-        os.remove(server_main.DB_PATH)
-    server_main.init_db()
+    if os.path.exists(server_config.DB_PATH):
+        os.remove(server_config.DB_PATH)
+    server_db.init_db()
 
-    # Reset settings file
-    if os.path.exists(server_main.SETTINGS_FILE):
-        os.remove(server_main.SETTINGS_FILE)
+    if os.path.exists(server_config.SETTINGS_FILE):
+        os.remove(server_config.SETTINGS_FILE)
 
-    # Reset in-memory rate limiters and cache dir cleanly between tests
-    server_main._login_failures.clear()
-    server_main._basic_failures.clear()
-    if os.path.exists(server_main.CACHE_PATH):
-        shutil.rmtree(server_main.CACHE_PATH, ignore_errors=True)
-    os.makedirs(os.path.join(server_main.CACHE_PATH, "posters"), exist_ok=True)
-    os.makedirs(os.path.join(server_main.CACHE_PATH, "fanarts"), exist_ok=True)
+    server_auth._login_failures.clear()
+    server_auth._basic_failures.clear()
+    server_plex._plex_items_cache["data"] = None
+    server_plex._plex_items_cache["ts"] = 0
+    server_metadata.clear_detail_caches()
+
+    if os.path.exists(server_config.CACHE_PATH):
+        shutil.rmtree(server_config.CACHE_PATH, ignore_errors=True)
+    os.makedirs(os.path.join(server_config.CACHE_PATH, "posters"), exist_ok=True)
+    os.makedirs(os.path.join(server_config.CACHE_PATH, "fanarts"), exist_ok=True)
 
     # Never hit real TMDB for artwork during tests
     monkeypatch.setattr(
-        server_main,
+        server_metadata,
         "download_artwork_sync",
         lambda media_type, tmdb_id, show_tmdb_id, season, episode, title, show_title: {
             "title": title,
@@ -134,6 +145,16 @@ def server_env(monkeypatch):
 
     return {
         "main": server_main,
+        "config": server_config,
+        "db": server_db,
+        "auth": server_auth,
+        "metadata": server_metadata,
+        "plex": server_plex,
+        "sync": server_sync,
+        "routes_config": routes_config,
+        "routes_history": routes_history,
+        "routes_setup": routes_setup,
+        "routes_webhooks": routes_webhooks,
         "client": client,
         "token": TEST_API_TOKEN,
         "password": TEST_PASSWORD,

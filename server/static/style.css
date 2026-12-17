@@ -56,6 +56,16 @@ body {
 html {
     scrollbar-width: thin;
     scrollbar-color: rgba(255, 255, 255, 0.18) var(--bg-color);
+    scrollbar-gutter: stable;
+}
+
+/* Lock background page scroll whenever any modal/overlay is open */
+html.modal-open,
+body.modal-open,
+html:has(.overlay:not(.hidden)),
+body:has(.overlay:not(.hidden)) {
+    overflow: hidden !important;
+    overscroll-behavior: none;
 }
 
 ::-webkit-scrollbar {
@@ -129,6 +139,7 @@ body {
     align-items: center;
     justify-content: center;
     z-index: 2000;
+    overscroll-behavior: contain;
 }
 
 .login-box {
@@ -997,23 +1008,27 @@ button:disabled {
 
 /* Tooltip para el hover del fab-action */
 .fab-action::before {
-    content: attr(title);
+    content: attr(data-tooltip);
     position: absolute;
     right: 60px;
-    background: rgba(0, 0, 0, 0.8);
-    color: var(--color-ffffff);
+    background: linear-gradient(180deg, rgba(24, 30, 40, 0.96) 0%, rgba(13, 17, 23, 0.98) 100%);
+    color: #f0f6fc;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(88, 166, 255, 0.16);
     padding: 6px 12px;
-    border-radius: 6px;
-    font-size: 0.85rem;
+    border-radius: 8px;
+    font-size: 0.82rem;
     white-space: nowrap;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 0.2s;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    transform: translateX(4px);
     font-weight: 500;
 }
 
 .fab-action:hover::before {
     opacity: 1;
+    transform: translateX(0);
 }
 
 /* TMDB Search Results */
@@ -1816,6 +1831,7 @@ input[type=number].config-val-input:focus {
     max-height: 88vh;
     overflow-y: auto;
     overflow-x: hidden;
+    overscroll-behavior: contain;
     border-radius: 18px;
     padding: 0 !important;
     background: rgba(14, 18, 24, 0.95);
@@ -2085,11 +2101,21 @@ input[type=number].config-val-input:focus {
     font-size: 0.88rem;
     font-weight: 700;
     backdrop-filter: blur(8px);
-    transition: transform 0.2s ease;
+    text-decoration: none;
+    transition: transform 0.2s ease, filter 0.2s ease, box-shadow 0.2s ease;
+}
+
+a.media-rating-pill {
+    cursor: pointer;
 }
 
 .media-rating-pill:hover {
     transform: translateY(-2px);
+}
+
+a.media-rating-pill:hover {
+    filter: brightness(1.15);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
 }
 
 .rating-tmdb {
@@ -2683,4 +2709,115 @@ input[type=number].config-val-input:focus {
     .media-detail-body {
         padding: 20px;
     }
+}
+
+/* ==========================================================================
+   MODAL SCROLL CONTAINMENT & CUSTOM DARK GLASSMORPHIC TOOLTIPS
+   ========================================================================== */
+
+#config-modal .login-box,
+#log-content {
+    overscroll-behavior: contain;
+}
+
+.syncpk-tooltip {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 99999;
+    pointer-events: none;
+    max-width: 280px;
+    padding: 7px 12px;
+    border-radius: 9px;
+    background: linear-gradient(180deg, rgba(24, 30, 42, 0.96) 0%, rgba(13, 17, 23, 0.98) 100%);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow:
+        0 12px 32px rgba(0, 0, 0, 0.65),
+        0 0 0 1px rgba(88, 166, 255, 0.16),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    color: #f0f6fc;
+    font-family: var(--font-family, 'Inter', sans-serif);
+    font-size: 0.78rem;
+    font-weight: 500;
+    line-height: 1.4;
+    letter-spacing: 0.01em;
+    text-align: center;
+    white-space: normal;
+    word-wrap: break-word;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(4px) scale(0.97);
+    transition:
+        opacity 0.16s cubic-bezier(0.16, 1, 0.3, 1),
+        transform 0.16s cubic-bezier(0.16, 1, 0.3, 1),
+        visibility 0.16s;
+}
+
+.syncpk-tooltip[data-placement="bottom"] {
+    transform: translateY(-4px) scale(0.97);
+}
+
+.syncpk-tooltip.visible {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0) scale(1);
+}
+
+.syncpk-tooltip::after {
+    content: "";
+    position: absolute;
+    left: var(--tooltip-arrow-x, 50%);
+    width: 8px;
+    height: 8px;
+    background: rgba(15, 20, 28, 0.98);
+    border-right: 1px solid rgba(255, 255, 255, 0.14);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    transform: translateX(-50%) rotate(45deg);
+    bottom: -5px;
+}
+
+.syncpk-tooltip[data-placement="bottom"]::after {
+    top: -5px;
+    bottom: auto;
+    background: rgba(24, 30, 42, 0.98);
+    border-right: none;
+    border-bottom: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.14);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* Lightweight pure-CSS dark tooltip for standalone pages (setup.html / import.html) */
+[data-css-tooltip] {
+    position: relative;
+}
+
+[data-css-tooltip]::after {
+    content: attr(data-css-tooltip);
+    position: absolute;
+    bottom: calc(100% + 9px);
+    left: 50%;
+    transform: translateX(-50%) translateY(4px);
+    padding: 6px 11px;
+    border-radius: 8px;
+    background: linear-gradient(180deg, rgba(24, 30, 42, 0.96) 0%, rgba(13, 17, 23, 0.98) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(88, 166, 255, 0.16);
+    color: #f0f6fc;
+    font-size: 0.78rem;
+    font-weight: 500;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s;
+    z-index: 9999;
+}
+
+[data-css-tooltip]:hover::after,
+[data-css-tooltip]:focus-visible::after {
+    opacity: 1;
+    visibility: visible;
+    transform: translateX(-50%) translateY(0);
 }

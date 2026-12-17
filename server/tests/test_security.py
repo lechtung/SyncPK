@@ -30,9 +30,9 @@ def test_login_sets_httponly_cookie_and_grants_access(server_env):
 
 def test_login_rate_limit_cannot_be_bypassed_with_fake_xff(server_env):
     """When TRUST_PROXY=false, rotating X-Forwarded-For must NOT bypass the 5-attempt limit."""
-    m = server_env["main"]
+    cfg = server_env["config"]
     client = server_env["client"]
-    m.TRUST_PROXY = False
+    cfg.TRUST_PROXY = False
 
     for i in range(5):
         r = client.post(
@@ -51,9 +51,9 @@ def test_login_rate_limit_cannot_be_bypassed_with_fake_xff(server_env):
 
 
 def test_login_rate_limit_uses_xff_when_trust_proxy_true(server_env):
-    m = server_env["main"]
+    cfg = server_env["config"]
     client = server_env["client"]
-    m.TRUST_PROXY = True
+    cfg.TRUST_PROXY = True
 
     for _ in range(5):
         r = client.post(
@@ -92,12 +92,12 @@ def test_basic_auth_rate_limit(server_env):
 
 
 def test_cache_allowlist_and_path_traversal_blocked(server_env):
-    m = server_env["main"]
+    cfg = server_env["config"]
     client = server_env["client"]
     headers = server_env["auth_headers"]
 
     # Create a valid cached poster
-    valid_poster = os.path.join(m.CACHE_PATH, "posters", "movie_1.jpg")
+    valid_poster = os.path.join(cfg.CACHE_PATH, "posters", "movie_1.jpg")
     with open(valid_poster, "wb") as f:
         f.write(b"\xff\xd8\xff\xe0test")
 
@@ -117,18 +117,18 @@ def test_cache_allowlist_and_path_traversal_blocked(server_env):
 
 
 def test_sanitize_log_masks_all_secrets(server_env):
-    m = server_env["main"]
+    cfg = server_env["config"]
     raw = (
-        f"GET https://api.themoviedb.org/3/movie/1?api_key={m.TMDB_API_KEY} "
-        f"https://www.omdbapi.com/?apikey={m.OMDB_API_KEY} "
-        f"mdb={m.MDBLIST_API_KEY} X-Plex-Token={m.PLEX_TOKEN} "
+        f"GET https://api.themoviedb.org/3/movie/1?api_key={cfg.TMDB_API_KEY} "
+        f"https://www.omdbapi.com/?apikey={cfg.OMDB_API_KEY} "
+        f"mdb={cfg.MDBLIST_API_KEY} X-Plex-Token={cfg.PLEX_TOKEN} "
         f"WEB_HASH=deadbeef1234 WEB_PASSWORD=mysecret"
     )
-    cleaned = m.sanitize_log(raw)
-    assert m.TMDB_API_KEY not in cleaned
-    assert m.OMDB_API_KEY not in cleaned
-    assert m.MDBLIST_API_KEY not in cleaned
-    assert m.PLEX_TOKEN not in cleaned
+    cleaned = cfg.sanitize_log(raw)
+    assert cfg.TMDB_API_KEY not in cleaned
+    assert cfg.OMDB_API_KEY not in cleaned
+    assert cfg.MDBLIST_API_KEY not in cleaned
+    assert cfg.PLEX_TOKEN not in cleaned
     assert "deadbeef1234" not in cleaned
     assert "mysecret" not in cleaned
 

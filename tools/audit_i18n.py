@@ -69,15 +69,15 @@ else:
 js_files = [
     PROJECT_ROOT / 'server' / 'static' / 'app.js',
     PROJECT_ROOT / 'server' / 'static' / 'setup.js',
-    PROJECT_ROOT / 'server' / 'static' / 'import.js'
-]
+    PROJECT_ROOT / 'server' / 'static' / 'import.js',
+] + sorted((PROJECT_ROOT / 'server' / 'static' / 'js').glob('*.js'))
 
 js_keys = {}
 for js_path in js_files:
     if js_path.exists():
         with open(js_path, 'r', encoding='utf-8') as f:
             content = f.read()
-        rel_name = js_path.name
+        rel_name = str(js_path.relative_to(PROJECT_ROOT / 'server' / 'static')).replace('\\', '/')
         # Match t("key"), currentLangData.key, currentLangData["key"], getTranslation("key")
         matches = re.findall(r'\bcurrentLangData\.([a-zA-Z0-9_]+)\b', content)
         matches += re.findall(r'\bcurrentLangData\[[\'\"]([a-zA-Z0-9_]+)[\'\"]\]', content)
