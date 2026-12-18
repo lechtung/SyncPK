@@ -295,6 +295,49 @@ def test_tmdb_artwork_download_episode_show_vs_season_and_episode_vs_show(server
     assert os.path.exists(os.path.join(cfg.CACHE_PATH, "fanarts", res_b["fanart_path"]))
 
 
+def test_tmdb_episode_artwork_falls_back_to_show_when_season_or_episode_404(server_env, monkeypatch):
+    """When TMDB returns 404 for a season or episode, poster and fanart gracefully fall back to show artwork."""
+    cfg = server_env["config"]
+    md = server_env["metadata"]
+    monkeypatch.setenv("SYNC_LANGUAGE", "es")
+    monkeypatch.setenv("POSTER_QUALITY", "w185")
+    monkeypatch.setenv("FANART_QUALITY", "w300")
+    monkeypatch.setenv("POSTER_PREF", "season")
+    monkeypatch.setenv("FANART_PREF", "episode")
+
+    requested = []
+
+    class _Season404Client:
+        async def get(self, url, headers=None, timeout=None):
+            requested.append(url)
+            if "/season/2/episode/1" in url or "/season/2?" in url:
+                return SimpleNamespace(status_code=404, json=lambda: {})
+            if "/tv/72844?" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "name": "La maldición de Hill House",
+                        "poster_path": "/hill_house_show_poster.jpg",
+                        "backdrop_path": "/hill_house_show_backdrop.jpg",
+                    },
+                )
+            if "image.tmdb.org" in url:
+                return SimpleNamespace(status_code=200, content=b"\xff\xd8\xff\xe0FAKEJPG")
+            return SimpleNamespace(status_code=404, json=lambda: {})
+
+    res = asyncio.run(
+        md.download_artwork_async(
+            _Season404Client(), "episode", None, "72844", 2, 1, "El mejor de los lugares", "La maldición de Hill House"
+        )
+    )
+    assert res["poster_path"] == "show_72844_s2_poster_season_es_w185.jpg"
+    assert res["fanart_path"] == "show_72844_s2e1_fanart_episode_es_w300.jpg"
+    assert any("/hill_house_show_poster.jpg" in u for u in requested)
+    assert any("/hill_house_show_backdrop.jpg" in u for u in requested)
+    assert os.path.exists(os.path.join(cfg.CACHE_PATH, "posters", res["poster_path"]))
+    assert os.path.exists(os.path.join(cfg.CACHE_PATH, "fanarts", res["fanart_path"]))
+
+
 def test_artwork_dynamic_and_fixed_sizes(server_env, monkeypatch):
     md = server_env["metadata"]
 

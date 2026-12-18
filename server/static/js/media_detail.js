@@ -1,6 +1,6 @@
 // Media Detail Modal (TMDB + OMDb/MDBList integrated cinematic view)
 
-import { state, apiFetch, setTooltip } from './state.js';
+import { state, apiFetch, setTooltip, escapeHTML } from './state.js';
 
 let _detailSeq = 0;
 let _currentRatingLinks = { tmdb: null, imdb: null };
@@ -732,7 +732,9 @@ function _renderSeasonEpisodesContent(data, showData, showTmdbId, localItem) {
 
                 const titleRow = document.createElement('div');
                 titleRow.className = 'episode-title-row';
-                titleRow.innerHTML = `<span class="episode-num">${ep.episode_number}</span> <span class="episode-name">${ep.name || (state.currentLangData.unit_episode || 'Episode') + ' ' + ep.episode_number}</span>`;
+                const safeEpNum = escapeHTML(String(ep.episode_number ?? ''));
+                const safeEpName = escapeHTML(ep.name || ((state.currentLangData.unit_episode || 'Episode') + ' ' + ep.episode_number));
+                titleRow.innerHTML = `<span class="episode-num">${safeEpNum}</span> <span class="episode-name">${safeEpName}</span>`;
 
                 const meta = document.createElement('div');
                 meta.className = 'episode-meta-row';
@@ -751,8 +753,8 @@ function _renderSeasonEpisodesContent(data, showData, showTmdbId, localItem) {
                         airDateFormatted = ep.air_date;
                     }
                 }
-                const rt = ep.runtime ? `${ep.runtime}m` : '';
-                const parts = [scoreBadge, airDateFormatted, rt].filter(Boolean);
+                const rt = ep.runtime ? `${escapeHTML(String(ep.runtime))}m` : '';
+                const parts = [scoreBadge, escapeHTML(airDateFormatted), rt].filter(Boolean);
                 meta.innerHTML = parts.join(' <span style="opacity:0.4">•</span> ');
 
                 info.appendChild(titleRow);
@@ -981,9 +983,9 @@ function _appendExternalRatings(omdb, links = _currentRatingLinks) {
 
     if (omdb.imdb && omdb.imdb.score && !ratingsEl.querySelector('.rating-imdb')) {
         const pill = _createRatingPill('rating-imdb', links && links.imdb, 'IMDb');
-        const votes = omdb.imdb.votes ? ` <span class="rating-votes">(${omdb.imdb.votes})</span>` : '';
+        const votes = omdb.imdb.votes ? ` <span class="rating-votes">(${escapeHTML(String(omdb.imdb.votes))})</span>` : '';
         const rawScore = Number(omdb.imdb.score);
-        const imdbScore = !isNaN(rawScore) ? rawScore.toFixed(1) : omdb.imdb.score;
+        const imdbScore = !isNaN(rawScore) ? rawScore.toFixed(1) : escapeHTML(String(omdb.imdb.score));
         pill.innerHTML = `<span><i class="fa-brands fa-imdb" style="font-size:1.15em; vertical-align:middle; margin-right:3px;"></i>IMDb</span> <span>${imdbScore}</span>${votes}`;
         ratingsEl.appendChild(pill);
     }
@@ -991,7 +993,7 @@ function _appendExternalRatings(omdb, links = _currentRatingLinks) {
         const pill = _createRatingPill('rating-rt', null, 'Rotten Tomatoes');
         const rawRt = String(omdb.rotten_tomatoes).replace('%', '').trim();
         const numRt = parseFloat(rawRt);
-        const rtScore = !isNaN(numRt) ? (numRt / 10).toFixed(1) : rawRt;
+        const rtScore = !isNaN(numRt) ? (numRt / 10).toFixed(1) : escapeHTML(rawRt);
         pill.innerHTML = `<span>🍅 RT</span> <span>${rtScore}</span>`;
         ratingsEl.appendChild(pill);
     }
@@ -999,7 +1001,7 @@ function _appendExternalRatings(omdb, links = _currentRatingLinks) {
         const pill = _createRatingPill('rating-meta', null, 'Metacritic');
         const rawMeta = String(omdb.metacritic).replace('/100', '').replace('%', '').trim();
         const numMeta = parseFloat(rawMeta);
-        const metaScore = !isNaN(numMeta) ? (numMeta / 10).toFixed(1) : rawMeta;
+        const metaScore = !isNaN(numMeta) ? (numMeta / 10).toFixed(1) : escapeHTML(rawMeta);
         pill.innerHTML = `<span>Ⓜ️ Meta</span> <span>${metaScore}</span>`;
         ratingsEl.appendChild(pill);
     }

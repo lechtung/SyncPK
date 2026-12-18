@@ -26,15 +26,21 @@ fi
 
 REMOTE_VER=$("$PYTHON_CMD" -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag_name"].lstrip("vV"))' "$TMP" 2>/dev/null || true)
 
-if [ -z "$REMOTE_VER" ]; then
+if [ -z "$REMOTE_VER" ] || ! [[ "$REMOTE_VER" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
     echo "Error: Invalid remote version ($REMOTE_VER)"
     exit 1
 fi
+
+HAS_CHECKSUMS=$("$PYTHON_CMD" -c 'import json,sys; assets=json.load(open(sys.argv[1])).get("assets",[]); print("1" if any(a.get("name")=="checksums.sha256" for a in assets) else "0")' "$TMP" 2>/dev/null || echo "0")
 
 LOCAL_VER=$(cat "$LOCAL_VER_FILE" 2>/dev/null | tr -d ' \n\r' | sed 's/^[vV]//') || LOCAL_VER="0.0.0"
 
 # Semantic version comparison (only update if remote is newer)
 if [ "$REMOTE_VER" != "$LOCAL_VER" ] && [ "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -n1)" = "$REMOTE_VER" ]; then
+    if [ "$HAS_CHECKSUMS" != "1" ]; then
+        echo "Release $REMOTE_VER assets (checksums.sha256) not published yet (CI still running or failed). Waiting..."
+        exit 0
+    fi
     echo "New version available: $REMOTE_VER (Local: $LOCAL_VER)"
     
     # Read settings from .env - Supports single, double or no quotes

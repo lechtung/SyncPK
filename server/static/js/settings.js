@@ -8,6 +8,7 @@ import {
     updateOverlayResult,
     hideOverlay,
     setTooltip,
+    escapeHTML,
 } from './state.js';
 import { reloadHistory } from './history.js';
 
@@ -670,7 +671,9 @@ export function setupConfigModal() {
                     status.innerHTML = `<i class="fa-solid fa-circle-check"></i> ${state.currentLangData[successKey] || 'Valid API Key!'}`;
                 } else {
                     status.className = 'test-feedback error';
-                    status.innerHTML = `<i class="fa-solid fa-circle-xmark"></i> ${state.currentLangData[failKey] || 'Invalid API Key.'} (${data.status || data.error || ''})`;
+                    const safeFail = escapeHTML(state.currentLangData[failKey] || 'Invalid API Key.');
+                    const safeDetail = escapeHTML(String(data.status || data.error || ''));
+                    status.innerHTML = `<i class="fa-solid fa-circle-xmark"></i> ${safeFail} (${safeDetail})`;
                 }
             } catch (e) {
                 status.className = 'test-feedback error';

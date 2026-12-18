@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import json
 import os
@@ -35,10 +36,14 @@ async def plex_webhook(request: Request):
             cursor = conn.cursor()
             if sync.process_plex_payload(payload, cursor):
                 conn.commit()
+                return True
+            return False
         finally:
             conn.close()
 
-    await run_in_threadpool(_db_task)
+    changed = await run_in_threadpool(_db_task)
+    if changed:
+        asyncio.create_task(config.manager.broadcast(json.dumps({"type": "reload_history"})))
     return {"status": "success"}
 
 
@@ -55,10 +60,14 @@ async def kodi_webhook(request: Request):
             cursor = conn.cursor()
             if sync.process_kodi_payload(payload, cursor):
                 conn.commit()
+                return True
+            return False
         finally:
             conn.close()
 
-    await run_in_threadpool(_db_task)
+    changed = await run_in_threadpool(_db_task)
+    if changed:
+        asyncio.create_task(config.manager.broadcast(json.dumps({"type": "reload_history"})))
     return {"status": "success"}
 
 
@@ -129,8 +138,12 @@ async def kodi_unwatch_webhook(request: Request):
             now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             cursor.execute(
                 """
-                INSERT OR REPLACE INTO deleted_history (id, media_type, title, show_title, season, episode, tmdb_id, show_tmdb_id, deleted_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO deleted_history (
+                    id, media_type, title, show_title, season, episode,
+                    tmdb_id, imdb_id, tvdb_id, show_tmdb_id, show_imdb_id, show_tvdb_id,
+                    year, show_year, deleted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item.get("id"),
@@ -140,7 +153,13 @@ async def kodi_unwatch_webhook(request: Request):
                     item.get("season"),
                     item.get("episode"),
                     item.get("tmdb_id"),
+                    item.get("imdb_id"),
+                    item.get("tvdb_id"),
                     item.get("show_tmdb_id"),
+                    item.get("show_imdb_id"),
+                    item.get("show_tvdb_id"),
+                    item.get("year"),
+                    item.get("show_year"),
                     now_utc,
                 ),
             )
@@ -170,7 +189,10 @@ async def kodi_unwatch_webhook(request: Request):
         finally:
             conn.close()
 
-    return await run_in_threadpool(_unwatch_task)
+    result = await run_in_threadpool(_unwatch_task)
+    if isinstance(result, dict) and result.get("unwatched"):
+        asyncio.create_task(config.manager.broadcast(json.dumps({"type": "reload_history"})))
+    return result
 
 
 @router.post("/webhook/kodi/bulk", dependencies=[Depends(verify_webhook_token)])
@@ -201,6 +223,7 @@ async def kodi_webhook_bulk(request: Request, background_tasks: BackgroundTasks)
     count = await run_in_threadpool(_bulk_process)
     if count > 0:
         background_tasks.add_task(metadata.download_missing_artwork_async)
+        asyncio.create_task(config.manager.broadcast(json.dumps({"type": "reload_history"})))
     return {"status": "success", "processed": count}
 
 

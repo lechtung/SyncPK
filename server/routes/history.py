@@ -588,8 +588,12 @@ def delete_history_item(
                 now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 cursor.execute(
                     """
-                    INSERT OR REPLACE INTO deleted_history (id, media_type, title, show_title, season, episode, tmdb_id, show_tmdb_id, deleted_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR REPLACE INTO deleted_history (
+                        id, media_type, title, show_title, season, episode,
+                        tmdb_id, imdb_id, tvdb_id, show_tmdb_id, show_imdb_id, show_tvdb_id,
+                        year, show_year, deleted_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         d_item.get("id"),
@@ -599,7 +603,13 @@ def delete_history_item(
                         d_item.get("season"),
                         d_item.get("episode"),
                         d_item.get("tmdb_id"),
+                        d_item.get("imdb_id"),
+                        d_item.get("tvdb_id"),
                         d_item.get("show_tmdb_id"),
+                        d_item.get("show_imdb_id"),
+                        d_item.get("show_tvdb_id"),
+                        d_item.get("year"),
+                        d_item.get("show_year"),
                         now_utc,
                     ),
                 )
@@ -825,6 +835,15 @@ async def fix_history_match(req: FixMatchRequest, authorization: str = Depends(a
     target_item = dict(target_row)
     sync_lang = os.getenv("SYNC_LANGUAGE", "en")
     target_media_type = "episode" if req.media_type in ["tv", "episode"] else "movie"
+    same_media_type = target_item.get("media_type") == target_media_type
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    tmdb_headers = {}
+    if len(config.TMDB_API_KEY) > 40:
+        tmdb_headers["Authorization"] = f"Bearer {config.TMDB_API_KEY}"
+        auth_param = ""
+    else:
+        auth_param = f"api_key={config.TMDB_API_KEY}&"
 
     updated_count = 0
     await run_in_threadpool(_prewarm_tmdb_dns)
@@ -834,28 +853,43 @@ async def fix_history_match(req: FixMatchRequest, authorization: str = Depends(a
             updated_info = await metadata.download_artwork_async(
                 client, "movie", req.new_tmdb_id, None, None, None, "", ""
             )
-            tmdb_headers = {}
-            if len(config.TMDB_API_KEY) > 40:
-                tmdb_headers["Authorization"] = f"Bearer {config.TMDB_API_KEY}"
-                auth_param = ""
-            else:
-                auth_param = f"api_key={config.TMDB_API_KEY}&"
 
             m_data = await metadata.fetch_json(
                 client,
-                f"https://api.themoviedb.org/3/movie/{req.new_tmdb_id}?{auth_param}language={sync_lang}",
+                f"https://api.themoviedb.org/3/movie/{req.new_tmdb_id}?{auth_param}language={sync_lang}&append_to_response=external_ids",
                 headers=tmdb_headers,
             )
             new_year = None
-            if m_data and m_data.get("release_date"):
-                try:
-                    new_year = int(m_data["release_date"].split("-")[0])
-                except Exception:
-                    pass
+            new_imdb_id = None
+            if m_data:
+                if m_data.get("release_date"):
+                    try:
+                        new_year = int(m_data["release_date"].split("-")[0])
+                    except Exception:
+                        pass
+                new_imdb_id = (m_data.get("external_ids") or {}).get("imdb_id") or m_data.get("imdb_id")
 
             p_p = updated_info.get("poster_path")
             f_p = updated_info.get("fanart_path")
             new_title = updated_info.get("title") or (m_data.get("title") if m_data else None) or target_item.get("title")
+
+            # Recalculate plex_guid against fresh local Plex library so subsequent edits/deletes target the corrected movie
+            new_plex_guid = None
+            try:
+                plex_movies, _ = await run_in_threadpool(plex.get_plex_items_map, True)
+                matched = plex.match_movie(
+                    {"movie": {"title": new_title}},
+                    plex_movies,
+                    tmdb_id=req.new_tmdb_id,
+                    year=new_year,
+                    imdb_id=new_imdb_id,
+                )
+                if matched:
+                    new_plex_guid = matched.get("guid")
+            except Exception as e:
+                print(f"[fix_match] Could not refresh Plex movie GUID: {e}")
+
+            keep_kodi_id = target_item.get("kodi_id") if same_media_type else None
 
             cursor.execute(
                 """
@@ -863,18 +897,26 @@ async def fix_history_match(req: FixMatchRequest, authorization: str = Depends(a
                 SET media_type = 'movie',
                     tmdb_id = ?,
                     show_tmdb_id = NULL,
-                    imdb_id = NULL,
+                    show_imdb_id = NULL,
+                    show_tvdb_id = NULL,
+                    imdb_id = ?,
                     tvdb_id = NULL,
+                    plex_guid = ?,
+                    plex_show_guid = NULL,
+                    kodi_id = ?,
+                    kodi_show_id = NULL,
                     season = NULL,
                     episode = NULL,
                     show_title = NULL,
+                    show_year = NULL,
                     title = ?,
                     year = COALESCE(?, year),
                     poster_path = COALESCE(?, poster_path),
-                    fanart_path = COALESCE(?, fanart_path)
+                    fanart_path = COALESCE(?, fanart_path),
+                    created_at = ?
                 WHERE id = ?
                 """,
-                (req.new_tmdb_id, new_title, new_year, p_p, f_p, req.id),
+                (req.new_tmdb_id, new_imdb_id, new_plex_guid, keep_kodi_id, new_title, new_year, p_p, f_p, now_utc, req.id),
             )
             conn.commit()
             updated_count = 1
@@ -883,51 +925,146 @@ async def fix_history_match(req: FixMatchRequest, authorization: str = Depends(a
             new_season = req.season or target_item.get("season") or 1
             new_episode = req.episode or target_item.get("episode") or 1
 
+            s_data = await metadata.fetch_json(
+                client,
+                f"https://api.themoviedb.org/3/tv/{new_show_id}?{auth_param}language={sync_lang}&append_to_response=external_ids",
+                headers=tmdb_headers,
+            )
+            new_show_year = None
+            new_show_imdb_id = None
+            new_show_tvdb_id = None
+            tmdb_show_name = None
+            if s_data:
+                if s_data.get("first_air_date"):
+                    try:
+                        new_show_year = int(s_data["first_air_date"].split("-")[0])
+                    except Exception:
+                        pass
+                ext_ids = s_data.get("external_ids") or {}
+                new_show_imdb_id = ext_ids.get("imdb_id")
+                if ext_ids.get("tvdb_id"):
+                    new_show_tvdb_id = str(ext_ids["tvdb_id"])
+                tmdb_show_name = s_data.get("name") or s_data.get("original_name")
+
+            new_plex_show_guid = None
+            plex_ep_guids = {}
+            try:
+                _, plex_shows = await run_in_threadpool(plex.get_plex_items_map, True)
+                s_key = plex.match_show(
+                    {"show": {"title": tmdb_show_name or target_item.get("show_title") or ""}},
+                    plex_shows,
+                    show_tmdb_id=new_show_id,
+                    year=new_show_year,
+                    show_imdb_id=new_show_imdb_id,
+                    show_tvdb_id=new_show_tvdb_id,
+                )
+                if s_key:
+                    for ps in plex_shows:
+                        if str(ps.get("ratingKey")) == str(s_key):
+                            new_plex_show_guid = ps.get("guid")
+                            break
+
+                    def _fetch_show_leaves():
+                        r = requests.get(
+                            f"{config.PLEX_URL}/library/metadata/{s_key}/allLeaves",
+                            headers=config.plex_headers,
+                            timeout=10,
+                        )
+                        if r.status_code == 200:
+                            return r.json().get("MediaContainer", {}).get("Metadata", [])
+                        return []
+
+                    for pep in await run_in_threadpool(_fetch_show_leaves):
+                        if pep.get("parentIndex") is not None and pep.get("index") is not None:
+                            plex_ep_guids[(int(pep["parentIndex"]), int(pep["index"]))] = pep.get("guid")
+            except Exception as e:
+                print(f"[fix_match] Could not refresh Plex show GUID: {e}")
+
             if req.scope == "series" and target_item.get("media_type") == "episode":
                 old_show_id = target_item.get("show_tmdb_id")
                 old_show_title = target_item.get("show_title")
                 if old_show_id:
                     cursor.execute(
-                        "SELECT id, season, episode, title, show_title FROM watch_history WHERE media_type = 'episode' AND (show_tmdb_id = ? OR show_title = ?)",
+                        "SELECT id, season, episode, title, show_title, kodi_id, kodi_show_id FROM watch_history WHERE media_type = 'episode' AND (show_tmdb_id = ? OR show_title = ?)",
                         (old_show_id, old_show_title),
                     )
                 else:
                     cursor.execute(
-                        "SELECT id, season, episode, title, show_title FROM watch_history WHERE media_type = 'episode' AND show_title = ?",
+                        "SELECT id, season, episode, title, show_title, kodi_id, kodi_show_id FROM watch_history WHERE media_type = 'episode' AND show_title = ?",
                         (old_show_title,),
                     )
                 rows_to_update = cursor.fetchall()
             else:
-                rows_to_update = [(req.id, new_season, new_episode, target_item.get("title"), target_item.get("show_title"))]
+                rows_to_update = [
+                    (
+                        req.id,
+                        new_season,
+                        new_episode,
+                        target_item.get("title"),
+                        target_item.get("show_title"),
+                        target_item.get("kodi_id"),
+                        target_item.get("kodi_show_id"),
+                    )
+                ]
 
-            for r_id, s_num, e_num, old_t, old_st in rows_to_update:
+            for r_id, s_num, e_num, old_t, old_st, old_kodi_id, old_kodi_show_id in rows_to_update:
                 updated_info = await metadata.download_artwork_async(
                     client, "episode", None, new_show_id, s_num, e_num, old_t, old_st
                 )
                 p_p = updated_info.get("poster_path")
                 f_p = updated_info.get("fanart_path")
                 u_title = updated_info.get("title")
-                u_show_title = updated_info.get("show_title")
+                u_show_title = updated_info.get("show_title") or tmdb_show_name
+                ep_plex_guid = (
+                    plex_ep_guids.get((int(s_num), int(e_num)))
+                    if s_num is not None and e_num is not None
+                    else None
+                )
+                keep_kodi_id = old_kodi_id if same_media_type else None
+                keep_kodi_show_id = old_kodi_show_id if same_media_type else None
 
                 cursor.execute(
                     """
                     UPDATE watch_history
                     SET media_type = 'episode',
                         show_tmdb_id = ?,
-                        show_imdb_id = NULL,
-                        show_tvdb_id = NULL,
+                        show_imdb_id = ?,
+                        show_tvdb_id = ?,
+                        show_year = COALESCE(?, show_year),
                         tmdb_id = NULL,
                         imdb_id = NULL,
                         tvdb_id = NULL,
+                        plex_guid = ?,
+                        plex_show_guid = ?,
+                        kodi_id = ?,
+                        kodi_show_id = ?,
                         season = ?,
                         episode = ?,
                         title = COALESCE(?, title),
                         show_title = COALESCE(?, show_title),
                         poster_path = COALESCE(?, poster_path),
-                        fanart_path = COALESCE(?, fanart_path)
+                        fanart_path = COALESCE(?, fanart_path),
+                        created_at = ?
                     WHERE id = ?
                     """,
-                    (new_show_id, s_num, e_num, u_title, u_show_title, p_p, f_p, r_id),
+                    (
+                        new_show_id,
+                        new_show_imdb_id,
+                        new_show_tvdb_id,
+                        new_show_year,
+                        ep_plex_guid,
+                        new_plex_show_guid,
+                        keep_kodi_id,
+                        keep_kodi_show_id,
+                        s_num,
+                        e_num,
+                        u_title,
+                        u_show_title,
+                        p_p,
+                        f_p,
+                        now_utc,
+                        r_id,
+                    ),
                 )
                 updated_count += 1
 
@@ -1404,6 +1541,8 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(auth.verify_a
         plex_guid = None
         target_rating_key = None
         target_year = None
+        target_imdb_id = None
+        target_tvdb_id = None
         found_duration = 0
         found_show_guid = None
         cloud_headers = {
@@ -1411,6 +1550,10 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(auth.verify_a
             "x-plex-token": config.PLEX_TOKEN,
             "x-plex-client-identifier": config.PLEX_CLIENT_ID,
         }
+
+        def _norm_title(val: str) -> str:
+            return "".join(ch for ch in (val or "").lower().strip() if ch.isalnum())
+
         try:
             search_type = "movies" if req.media_type == "movie" else "tv"
             search_lang = os.getenv("SYNC_LANGUAGE", "es")
@@ -1421,18 +1564,26 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(auth.verify_a
 
             if req.tmdb_id and config.TMDB_API_KEY:
                 tmdb_type = "movie" if req.media_type == "movie" else "tv"
-                tmdb_url = f"https://api.themoviedb.org/3/{tmdb_type}/{req.tmdb_id}"
+                tmdb_url = f"https://api.themoviedb.org/3/{tmdb_type}/{req.tmdb_id}?append_to_response=external_ids"
                 try:
                     tmdb_res = metadata.tmdb_get(tmdb_url, timeout=5)
                     if tmdb_res.status_code == 200:
                         data = tmdb_res.json()
+                        tmdb_title = data.get("title" if req.media_type == "movie" else "name")
+                        if tmdb_title and tmdb_title.lower() not in [t.lower() for t in search_titles]:
+                            search_titles.append(tmdb_title)
                         orig_title = data.get("original_title" if req.media_type == "movie" else "original_name")
-                        if orig_title and orig_title.lower() != req.title.lower():
+                        if orig_title and orig_title.lower() not in [t.lower() for t in search_titles]:
                             search_titles.append(orig_title)
 
                         date_str = data.get("release_date" if req.media_type == "movie" else "first_air_date", "")
                         if date_str and len(date_str) >= 4:
                             target_year = int(date_str[:4])
+
+                        ext_ids = data.get("external_ids") or {}
+                        target_imdb_id = ext_ids.get("imdb_id") or data.get("imdb_id")
+                        if ext_ids.get("tvdb_id"):
+                            target_tvdb_id = str(ext_ids["tvdb_id"])
 
                         if req.media_type == "movie":
                             found_duration = data.get("runtime") or 0
@@ -1443,50 +1594,168 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(auth.verify_a
                 except Exception as e:
                     print(f"[manual_add] Failed getting extra data from TMDB: {config.sanitize_log(str(e))}")
 
-            for title_to_search in search_titles:
-                print(f"[manual_add] Searching '{title_to_search}' in Plex Cloud (Discover)...")
-                cloud_search_url = (
-                    f"https://discover.provider.plex.tv/library/search"
-                    f"?query={urllib.parse.quote(title_to_search)}&limit=15"
-                    f"&searchTypes={search_type}&includeMetadata=1&searchProviders=discover"
-                )
-                c_res = requests.get(cloud_search_url, headers=cloud_headers, timeout=15)
-                if c_res.status_code == 200:
-                    cloud_meta = []
-                    for sr in c_res.json().get("MediaContainer", {}).get("SearchResults", []):
-                        for item in sr.get("SearchResult", []):
-                            if "Metadata" in item:
-                                cloud_meta.append(item["Metadata"])
-
-                    if cloud_meta:
-                        for item in cloud_meta:
-                            item_year = item.get("year")
-                            if target_year and item_year and abs(int(item_year) - target_year) > 1:
-                                continue
-
-                            if req.media_type == "movie":
-                                target_rating_key = item.get("ratingKey")
-                                plex_guid = item.get("guid")
-                                if item.get("duration"):
-                                    found_duration = int(item.get("duration")) // 60000
-                                print(f"[manual_add] Exact match! Found in Plex Cloud: {item.get('title')} ({item_year}) (key={target_rating_key})")
-                                break
-                            else:
-                                show_key = item.get("ratingKey")
-                                show_guid = item.get("guid")
-                                found_show_guid = show_guid
-                                print(f"[manual_add] Found show in Plex Cloud: {item.get('title')} ({item_year}) (key={show_key})")
-
-                                eps = plex.get_cloud_episodes_for_scope(show_guid, req.season, req.episode, "exact_episode")
+            # 1. Search local Plex library FIRST by TMDB/IMDb/TVDB ID (instant and unambiguous)
+            if config.PLEX_URL and config.PLEX_TOKEN:
+                try:
+                    plex_movies, plex_shows = plex.get_plex_items_map()
+                    if req.media_type == "movie":
+                        matched = plex.match_movie(
+                            {"movie": {"title": req.title}},
+                            plex_movies,
+                            tmdb_id=req.tmdb_id,
+                            year=target_year,
+                            imdb_id=target_imdb_id,
+                            tvdb_id=target_tvdb_id,
+                        )
+                        if matched and matched.get("guid"):
+                            plex_guid = matched.get("guid")
+                            if plex_guid.startswith("plex://"):
+                                target_rating_key = plex_guid.split("/")[-1]
+                            if matched.get("duration"):
+                                found_duration = int(matched.get("duration")) // 60000
+                            print(f"[manual_add] Matched movie in local Plex by ID: {matched.get('title')} (guid={plex_guid})")
+                    else:
+                        s_key = plex.match_show(
+                            {"show": {"title": req.title}},
+                            plex_shows,
+                            show_tmdb_id=req.tmdb_id,
+                            year=target_year,
+                            show_imdb_id=target_imdb_id,
+                            show_tvdb_id=target_tvdb_id,
+                        )
+                        if s_key:
+                            for ps in plex_shows:
+                                if str(ps.get("ratingKey")) == str(s_key):
+                                    found_show_guid = ps.get("guid")
+                                    break
+                            r_eps = requests.get(
+                                f"{config.PLEX_URL}/library/metadata/{s_key}/allLeaves",
+                                headers=config.plex_headers,
+                                timeout=10,
+                            )
+                            if r_eps.status_code == 200:
+                                for pep in r_eps.json().get("MediaContainer", {}).get("Metadata", []):
+                                    if pep.get("parentIndex") == req.season and pep.get("index") == req.episode:
+                                        plex_guid = pep.get("guid")
+                                        if plex_guid and plex_guid.startswith("plex://"):
+                                            target_rating_key = plex_guid.split("/")[-1]
+                                        if pep.get("duration"):
+                                            found_duration = int(pep.get("duration")) // 60000
+                                        print(f"[manual_add] Matched episode in local Plex by ID: {req.title} S{req.season}E{req.episode} (guid={plex_guid})")
+                                        break
+                            if not target_rating_key and found_show_guid:
+                                eps = plex.get_cloud_episodes_for_scope(found_show_guid, req.season, req.episode, "exact_episode")
                                 if eps:
                                     target_ep = eps[0]
                                     target_rating_key = target_ep.get("ratingKey")
                                     plex_guid = target_ep.get("guid")
                                     if target_ep.get("duration"):
                                         found_duration = int(target_ep.get("duration")) // 60000
-                                    break
-                if target_rating_key:
-                    break
+                except Exception as e:
+                    print(f"[manual_add] Local Plex lookup failed (will try Cloud): {e}")
+
+            # 2. Fallback to Plex Cloud (Discover) ONLY if not found locally, verifying tmdb:// / imdb:// IDs
+            if not target_rating_key and config.PLEX_TOKEN:
+                norm_targets = {_norm_title(t) for t in search_titles if t}
+                checked_keys = set()
+
+                for title_to_search in search_titles:
+                    print(f"[manual_add] Searching '{title_to_search}' in Plex Cloud (Discover)...")
+                    cloud_search_url = (
+                        f"https://discover.provider.plex.tv/library/search"
+                        f"?query={urllib.parse.quote(title_to_search)}&limit=15"
+                        f"&searchTypes={search_type}&includeMetadata=1&searchProviders=discover"
+                    )
+                    c_res = requests.get(cloud_search_url, headers=cloud_headers, timeout=15)
+                    if c_res.status_code != 200:
+                        continue
+
+                    cloud_meta = []
+                    for sr in c_res.json().get("MediaContainer", {}).get("SearchResults", []):
+                        for item in sr.get("SearchResult", []):
+                            if "Metadata" in item:
+                                cloud_meta.append(item["Metadata"])
+
+                    candidates = []
+                    for item in cloud_meta:
+                        item_year = item.get("year")
+                        if target_year and item_year and abs(int(item_year) - target_year) > 1:
+                            continue
+                        candidates.append(item)
+
+                    # Prioritize exact title matches first, then closest year
+                    candidates.sort(
+                        key=lambda it: (
+                            0
+                            if (
+                                _norm_title(it.get("title")) in norm_targets
+                                or _norm_title(it.get("originalTitle")) in norm_targets
+                            )
+                            else 1,
+                            abs(int(it.get("year")) - target_year) if (target_year and it.get("year")) else 99,
+                        )
+                    )
+
+                    for item in candidates[:5]:
+                        cand_key = item.get("ratingKey")
+                        if not cand_key or cand_key in checked_keys:
+                            continue
+                        checked_keys.add(cand_key)
+
+                        title_matches = (
+                            _norm_title(item.get("title")) in norm_targets
+                            or _norm_title(item.get("originalTitle")) in norm_targets
+                        )
+                        verified = False
+
+                        # Check external IDs on metadata.provider.plex.tv so we never pick a wrong title from the same year
+                        try:
+                            meta_url = f"https://metadata.provider.plex.tv/library/metadata/{cand_key}"
+                            m_res = requests.get(meta_url, headers=cloud_headers, timeout=10)
+                            if m_res.status_code == 200:
+                                m_list = m_res.json().get("MediaContainer", {}).get("Metadata", [])
+                                guids = m_list[0].get("Guid", []) if m_list else []
+                                c_imdb, c_tmdb, _ = plex.extract_ids(guids)
+                                if req.tmdb_id and c_tmdb and str(c_tmdb) == str(req.tmdb_id):
+                                    verified = True
+                                elif target_imdb_id and c_imdb and c_imdb == target_imdb_id:
+                                    verified = True
+                                elif c_tmdb or c_imdb:
+                                    # Candidate explicitly has different IDs -> reject!
+                                    continue
+                                elif title_matches:
+                                    verified = True
+                            elif title_matches:
+                                verified = True
+                        except Exception:
+                            if title_matches:
+                                verified = True
+
+                        if not verified:
+                            continue
+
+                        item_year = item.get("year")
+                        if req.media_type == "movie":
+                            target_rating_key = cand_key
+                            plex_guid = item.get("guid")
+                            if item.get("duration"):
+                                found_duration = int(item.get("duration")) // 60000
+                            print(f"[manual_add] Verified match in Plex Cloud: {item.get('title')} ({item_year}) (key={target_rating_key})")
+                            break
+                        else:
+                            show_guid = item.get("guid")
+                            found_show_guid = show_guid
+                            print(f"[manual_add] Verified show in Plex Cloud: {item.get('title')} ({item_year}) (key={cand_key})")
+                            eps = plex.get_cloud_episodes_for_scope(show_guid, req.season, req.episode, "exact_episode")
+                            if eps:
+                                target_ep = eps[0]
+                                target_rating_key = target_ep.get("ratingKey")
+                                plex_guid = target_ep.get("guid")
+                                if target_ep.get("duration"):
+                                    found_duration = int(target_ep.get("duration")) // 60000
+                                break
+                    if target_rating_key:
+                        break
         except Exception as e:
             print(f"[manual_add] Error in Plex lookup for '{req.title}': {e}")
 
@@ -1586,20 +1855,20 @@ def manual_add(req: ManualAddRequest, authorization: str = Depends(auth.verify_a
             m_title = (updated_info.get("title") if updated_info else None) or req.title
             cursor.execute(
                 """
-                INSERT INTO watch_history (origin, title, media_type, tmdb_id, watched_at, created_at, poster_path, fanart_path, plex_guid, duration, year)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO watch_history (origin, title, media_type, tmdb_id, imdb_id, tvdb_id, watched_at, created_at, poster_path, fanart_path, plex_guid, duration, year)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (final_origin, m_title, req.media_type, req.tmdb_id, final_watched_at, now_created, poster_path, fanart_path, plex_guid, found_duration, target_year),
+                (final_origin, m_title, req.media_type, req.tmdb_id, target_imdb_id, target_tvdb_id, final_watched_at, now_created, poster_path, fanart_path, plex_guid, found_duration, target_year),
             )
         else:
             ep_title = (updated_info.get("title") if updated_info else None) or f"Episode {req.episode}"
             s_title = (updated_info.get("show_title") if updated_info else None) or req.title
             cursor.execute(
                 """
-                INSERT INTO watch_history (origin, title, show_title, media_type, show_tmdb_id, season, episode, watched_at, created_at, poster_path, fanart_path, plex_guid, plex_show_guid, duration, show_year)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO watch_history (origin, title, show_title, media_type, show_tmdb_id, show_imdb_id, show_tvdb_id, season, episode, watched_at, created_at, poster_path, fanart_path, plex_guid, plex_show_guid, duration, show_year)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (final_origin, ep_title, s_title, req.media_type, req.tmdb_id, req.season, req.episode, final_watched_at, now_created, poster_path, fanart_path, plex_guid, found_show_guid, found_duration, target_year),
+                (final_origin, ep_title, s_title, req.media_type, req.tmdb_id, target_imdb_id, target_tvdb_id, req.season, req.episode, final_watched_at, now_created, poster_path, fanart_path, plex_guid, found_show_guid, found_duration, target_year),
             )
 
         conn.commit()

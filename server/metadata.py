@@ -344,17 +344,29 @@ async def download_artwork_async(client, media_type, tmdb_id, show_tmdb_id, seas
 
         if ep_data:
             current_title = ep_data.get("name") or title
-            if not has_fanart:
+
+        if not has_fanart:
+            f_url = None
+            if fanart_pref == "show" and show_data:
+                f_url = show_data.get("backdrop_path")
+            elif ep_data:
                 f_url = ep_data.get("still_path")
-                if fanart_pref == "show" and show_data:
-                    f_url = show_data.get("backdrop_path")
+            if not f_url and show_data:
+                f_url = show_data.get("backdrop_path")
+            if f_url:
                 fanart_ok = await _download_single_image(client, f_url, f_filename, "fanarts", f_size)
 
         if not has_poster:
-            if poster_pref == "season" and season_data:
-                poster_ok = await _download_single_image(client, season_data.get("poster_path"), p_filename, "posters", p_size)
+            p_url = None
+            if poster_pref == "season":
+                if season_data:
+                    p_url = season_data.get("poster_path")
+                if not p_url and show_data:
+                    p_url = show_data.get("poster_path")
             elif poster_pref == "show" and show_data:
-                poster_ok = await _download_single_image(client, show_data.get("poster_path"), p_filename, "posters", p_size)
+                p_url = show_data.get("poster_path")
+            if p_url:
+                poster_ok = await _download_single_image(client, p_url, p_filename, "posters", p_size)
 
     return {
         "title": current_title,
@@ -608,6 +620,8 @@ async def download_missing_artwork_async():
 
             if not _missing_artwork_rerun:
                 break
+        if attempted_ids:
+            print(f"[Artwork] Missing artwork download finished ({len(attempted_ids)} items checked).")
     except Exception as e:
         print(f"[Artwork] Error downloading missing artwork: {e}")
         traceback.print_exc()

@@ -116,32 +116,25 @@ def kodi_service(tmp_path, monkeypatch):
 
 
 def test_unwatch_suppression_blocks_self_echo_only_once(kodi_service, monkeypatch):
-    """F1: SyncPuller playcount=0 must suppress self-triggered OnUpdate echo, but allow real user unwatch."""
+    """F1 + B1: SyncPuller playcount=0 must suppress self-triggered OnUpdate echo, but allow real user unwatch via single worker queue."""
     m = kodi_service["mod"]
     monitor = m.SyncPKMonitor()
 
-    started = []
-
-    class FakeThread:
-        def __init__(self, target=None, args=(), daemon=True):
-            self.target = target
-            self.args = args
-
-        def start(self):
-            started.append((self.target.__name__, self.args))
-
-    monkeypatch.setattr(m.threading, "Thread", FakeThread)
+    worker_starts = []
+    monkeypatch.setattr(monitor, "_ensure_worker", lambda: worker_starts.append(True))
 
     notif_payload = json.dumps({"item": {"type": "movie", "id": 42}, "playcount": 0})
 
     # Suppress before SyncPuller marks playcount=0 -> echo ignored
     m._suppress_unwatch("movie", 42)
     monitor.onNotification("xbmc", "VideoLibrary.OnUpdate", notif_payload)
-    assert started == []
+    assert monitor._update_queue.empty()
+    assert worker_starts == []
 
-    # Subsequent manual unwatch by user -> dispatched
+    # Subsequent manual unwatch by user -> enqueued for worker
     monitor.onNotification("xbmc", "VideoLibrary.OnUpdate", notif_payload)
-    assert started == [("_handle_unwatch", ("movie", 42))]
+    assert worker_starts == [True]
+    assert monitor._update_queue.get_nowait() == ("unwatch", "movie", 42)
 
 
 def test_process_stop_copies_duration_before_reset(kodi_service, monkeypatch):
@@ -344,4 +337,247 @@ def test_pull_confirm_ids_only_for_deleted_and_updates_lastplayed(kodi_service, 
     assert any(c.get("movieid") == 2 and c.get("playcount") == 0 for c in set_calls)
     # Self-unwatch was suppressed for movie 2
     assert m._is_unwatch_suppressed("movie", 2) is True
+
+
+def test_manual_watch_sends_scrobble_and_suppress_watch_blocks_echo(kodi_service, monkeypatch):
+    """B1: Manual 'Mark as Watched' (playcount>=1) enqueues watch scrobble; _suppress_watch ignores self-echo."""
+    m = kodi_service["mod"]
+    monitor = m.SyncPKMonitor()
+    monkeypatch.setattr(monitor, "_ensure_worker", lambda: None)
+
+    notif_payload = json.dumps({"item": {"type": "movie", "id": 77}, "playcount": 1})
+
+    # Self-triggered watch from SyncPuller / PlayerMonitor -> ignored
+    m._suppress_watch("movie", 77)
+    monitor.onNotification("xbmc", "VideoLibrary.OnUpdate", notif_payload)
+    assert monitor._update_queue.empty()
+
+    # Manual "Mark as Watched" in Kodi UI -> enqueued
+    monitor.onNotification("xbmc", "VideoLibrary.OnUpdate", notif_payload)
+    action, item_type, item_id = monitor._update_queue.get_nowait()
+    assert (action, item_type, item_id) == ("watch", "movie", 77)
+
+    # Execute _handle_watch and verify scrobble payload sent to /webhook/kodi
+    kodi_service["rpc_responses"]["VideoLibrary.GetMovieDetails"] = {
+        "result": {
+            "moviedetails": {
+                "title": "Interstellar",
+                "year": 2014,
+                "imdbnumber": "tt0816692",
+                "uniqueid": {"imdb": "tt0816692", "tmdb": "157336"},
+                "lastplayed": "2025-05-01 21:30:00",
+                "runtime": 10140,
+            }
+        }
+    }
+    sent = []
+
+    class FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return b'{"status":"success"}'
+
+    def _fake_urlopen(req, timeout=10):
+        sent.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        return FakeResp()
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", _fake_urlopen)
+    monitor._handle_watch("movie", 77)
+
+    assert len(sent) == 1
+    assert "/webhook/kodi?" in sent[0][0]
+    body = sent[0][1]
+    assert body["event"] == "media.scrobble"
+    assert body["Metadata"]["title"] == "Interstellar"
+    assert body["Metadata"]["unique_ids"]["tmdb"] == "157336"
+    assert body["Metadata"]["duration"] == 10140
+    assert body["Metadata"]["watched_at"].endswith("Z")
+
+
+def test_pull_rpc_error_aborts_without_advancing_last_sync_date(kodi_service, monkeypatch):
+    """B2: JSON-RPC error during catalog load raises RpcError and preserves last_sync_date."""
+    m = kodi_service["mod"]
+    orig_ts = kodi_service["settings"]["last_sync_date"]
+
+    kodi_service["rpc_responses"]["VideoLibrary.GetMovies"] = {
+        "error": {"code": -32000, "message": "Database locked"}
+    }
+
+    class FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self):
+            return json.dumps({
+                "movies": [{"id": 1, "movie": {"title": "X", "ids": {"tmdb": "1"}}, "watched_at": "2025-02-01T10:00:00Z"}],
+                "shows": [], "deleted_movies": [], "deleted_shows": [],
+                "server_time": "2025-02-02T12:00:00Z",
+            }).encode("utf-8")
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", lambda req, timeout=30: FakeResp())
+
+    puller = m.SyncPuller()
+    puller._run_internal()
+    assert kodi_service["settings"]["last_sync_date"] == orig_ts
+
+
+def test_pull_pauses_mid_sync_on_scan_and_resumes_skipping_processed_ids(kodi_service, monkeypatch):
+    """B3: Mid-sync library scan aborts without saving last_sync_date, keeps processed IDs, and post-scan resume skips them."""
+    m = kodi_service["mod"]
+    orig_ts = kodi_service["settings"]["last_sync_date"]
+
+    scanning = {"active": False}
+    monkeypatch.setattr(m.xbmc, "getCondVisibility", lambda cond: scanning["active"], raising=False)
+
+    # Pass 1: Kodi only has Movie A (Movie B is being scraped by Kodi's scanner)
+    kodi_movies = [
+        {"movieid": 10, "title": "Movie A", "year": 2020, "uniqueid": {"tmdb": "100"}, "playcount": 0, "lastplayed": ""}
+    ]
+    kodi_service["rpc_responses"]["VideoLibrary.GetMovies"] = lambda p: {"result": {"movies": list(kodi_movies)}}
+    kodi_service["rpc_responses"]["VideoLibrary.GetTVShows"] = {"result": {"tvshows": []}}
+
+    set_calls = []
+
+    def _handle_set_movie(params):
+        set_calls.append(dict(params))
+        # Simulate Kodi starting a video library scan right after Movie A is processed!
+        if params.get("movieid") == 10:
+            scanning["active"] = True
+        return {"result": "OK"}
+
+    kodi_service["rpc_responses"]["VideoLibrary.SetMovieDetails"] = _handle_set_movie
+
+    server_payload = {
+        "movies": [
+            {"id": 501, "movie": {"title": "Movie A", "year": 2020, "ids": {"tmdb": "100"}}, "watched_at": "2025-02-02T20:00:00Z"},
+            {"id": 502, "movie": {"title": "Movie B", "year": 2024, "ids": {"tmdb": "200"}}, "watched_at": "2025-02-01T20:00:00Z"},
+        ],
+        "shows": [], "deleted_movies": [], "deleted_shows": [],
+        "server_time": "2025-02-03T12:00:00Z",
+    }
+
+    class FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return json.dumps(server_payload).encode("utf-8")
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", lambda req, timeout=30: FakeResp())
+
+    puller = m.SyncPuller()
+    puller._run_internal()
+
+    # Pass 1 aborted mid-sync: Movie A updated & remembered, last_sync_date NOT advanced
+    assert len(set_calls) == 1 and set_calls[0]["movieid"] == 10
+    assert ("m", 501) in puller._resumed_processed_ids
+    assert ("m", 502) not in puller._resumed_processed_ids
+    assert kodi_service["settings"]["last_sync_date"] == orig_ts
+
+    # Pass 2: Scan finishes; Movie B is now in Kodi library; resume runs with force_full_pull=True
+    scanning["active"] = False
+    kodi_movies[0]["playcount"] = 1
+    kodi_movies.append(
+        {"movieid": 20, "title": "Movie B", "year": 2024, "uniqueid": {"tmdb": "200"}, "playcount": 0, "lastplayed": ""}
+    )
+    set_calls.clear()
+
+    puller._run_internal(force_full_pull=True)
+
+    # Movie A (501) was skipped via _resumed_processed_ids, Movie B (502) was marked watched,
+    # resume memory cleared, and last_sync_date advanced!
+    assert len(set_calls) == 1 and set_calls[0]["movieid"] == 20
+    assert puller._resumed_processed_ids == set()
+    assert kodi_service["settings"]["last_sync_date"] == "2025-02-03T11:55:00Z"
+
+
+def test_pull_rewatch_keeps_newest_date_and_idle_skips_catalog(kodi_service, monkeypatch):
+    """B4: Multiple watches for same movie keep newest date without clobbering; empty incremental pull skips catalog load."""
+    m = kodi_service["mod"]
+
+    kodi_service["rpc_responses"]["VideoLibrary.GetMovies"] = {
+        "result": {
+            "movies": [
+                {"movieid": 1, "title": "Avatar", "year": 2009, "uniqueid": {"tmdb": "19995"}, "playcount": 1, "lastplayed": "2020-01-01 00:00:00"}
+            ]
+        }
+    }
+    kodi_service["rpc_responses"]["VideoLibrary.GetTVShows"] = {"result": {"tvshows": []}}
+    kodi_service["rpc_responses"]["VideoLibrary.SetMovieDetails"] = {"result": "OK"}
+
+    responses = [
+        {
+            "movies": [
+                {"id": 1, "movie": {"title": "Avatar", "year": 2009, "ids": {"tmdb": "19995"}}, "watched_at": "2024-05-24T00:00:00Z"},
+                {"id": 2, "movie": {"title": "Avatar", "year": 2009, "ids": {"tmdb": "19995"}}, "watched_at": "2026-09-16T20:00:00Z"},
+            ],
+            "shows": [], "deleted_movies": [], "deleted_shows": [],
+            "server_time": "2026-09-17T00:00:00Z",
+        },
+        {
+            "movies": [], "shows": [], "deleted_movies": [], "deleted_shows": [],
+            "server_time": "2026-09-17T00:15:00Z",
+        },
+    ]
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+            self.status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return json.dumps(self._payload).encode("utf-8")
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", lambda req, timeout=30: FakeResp(responses.pop(0)))
+
+    puller = m.SyncPuller()
+    puller._run_internal()
+
+    set_calls = [p for method, p in kodi_service["rpc_log"] if method == "VideoLibrary.SetMovieDetails"]
+    assert len(set_calls) == 1
+    assert set_calls[0]["lastplayed"].startswith("2026-09-16")
+
+    # Second call returns 0 items -> must NOT call VideoLibrary.GetMovies at all
+    kodi_service["rpc_log"].clear()
+    puller._run_internal()
+    assert not any(method == "VideoLibrary.GetMovies" for method, _ in kodi_service["rpc_log"])
+
+
+def test_queue_discards_404_and_max_attempts_without_blocking_next_item(kodi_service, monkeypatch):
+    """B4: Permanent HTTP 404 is discarded so subsequent queued webhooks still succeed; 5xx exceeding MAX_QUEUE_ATTEMPTS is dropped."""
+    m = kodi_service["mod"]
+
+    m.enqueue_webhook({"event": "media.scrobble", "Metadata": {"title": "Bad Route"}}, endpoint="/webhook/kodi/obsolete")
+    m.enqueue_webhook({"event": "media.scrobble", "Metadata": {"title": "Good Item"}}, endpoint="/webhook/kodi")
+
+    class FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return b"{}"
+
+    def _urlopen_mixed(req, timeout=10):
+        if "/obsolete" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+        return FakeResp()
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", _urlopen_mixed)
+    m.process_queue()
+
+    with m.get_db_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM webhook_queue").fetchone()[0] == 0
+
+    # Simulate an item that already reached MAX_QUEUE_ATTEMPTS - 1 and hits HTTP 500 -> discarded
+    m.enqueue_webhook({"event": "media.scrobble", "Metadata": {"title": "Poison"}}, endpoint="/webhook/kodi")
+    with m.get_db_connection() as conn:
+        conn.execute("UPDATE webhook_queue SET attempts = ?", (m.MAX_QUEUE_ATTEMPTS - 1,))
+
+    def _urlopen_500(req, timeout=10):
+        raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", _urlopen_500)
+    m.process_queue()
+
+    with m.get_db_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM webhook_queue").fetchone()[0] == 0
 

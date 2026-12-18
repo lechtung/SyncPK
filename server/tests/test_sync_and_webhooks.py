@@ -865,3 +865,84 @@ def test_kodi_bulk_downloads_missing_artwork_and_resync_creates_no_duplicates(se
     assert r2.status_code == 200
     assert len(_db_rows(db)) == 3
     assert downloaded_ids == []
+
+
+def test_webhooks_broadcast_reload_and_deleted_history_stores_full_ids(server_env, monkeypatch):
+    """Live Plex/Kodi/unwatch webhooks fire reload_history broadcast, ConnectionManager isolates dead sockets, and tombstones store full IDs."""
+    import asyncio
+
+    cfg = server_env["config"]
+    db = server_env["db"]
+    px = server_env["plex"]
+    client = server_env["client"]
+    token = server_env["token"]
+
+    # 1. Verify schema v2 and ConnectionManager resilience (0 clients + dead client cleanup)
+    conn = db.get_db_connection()
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    conn.close()
+
+    mgr = cfg.ConnectionManager()
+    # Zero clients: returns cleanly without error
+    asyncio.run(mgr.broadcast('{"type":"ping"}'))
+
+    received = []
+
+    class HealthyWS:
+        async def send_text(self, msg):
+            received.append(msg)
+
+    class DeadWS:
+        async def send_text(self, msg):
+            raise RuntimeError("broken pipe")
+
+    healthy = HealthyWS()
+    dead = DeadWS()
+    mgr.active_connections = [dead, healthy]
+    asyncio.run(mgr.broadcast('{"type":"reload_history"}'))
+    assert received == ['{"type":"reload_history"}']
+    assert dead not in mgr.active_connections
+    assert healthy in mgr.active_connections
+
+    # 2. Live webhooks trigger reload_history broadcast
+    broadcasts = []
+
+    async def _capture_broadcast(msg):
+        broadcasts.append(msg)
+
+    monkeypatch.setattr(cfg.manager, "broadcast", _capture_broadcast)
+    monkeypatch.setattr(px, "get_plex_items_map", lambda: ([], []))
+    monkeypatch.setattr(px, "unscrobble_plex", lambda item: True)
+
+    kodi_payload = {
+        "event": "media.scrobble",
+        "Metadata": {
+            "type": "movie",
+            "title": "Blade Runner",
+            "year": 1982,
+            "kodi_id": "88",
+            "unique_ids": {"imdb": "tt0083658", "tmdb": "78", "tvdb": "12345"},
+            "watched_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    }
+    r_kodi = client.post(f"/webhook/kodi?token={token}", json=kodi_payload)
+    assert r_kodi.status_code == 200
+    assert any("reload_history" in m for m in broadcasts)
+
+    broadcasts.clear()
+    r_unwatch = client.post(
+        f"/webhook/kodi/unwatch?token={token}",
+        json={"event": "media.unscrobble", "Metadata": kodi_payload["Metadata"]},
+    )
+    assert r_unwatch.status_code == 200 and r_unwatch.json().get("unwatched") is True
+    assert any("reload_history" in m for m in broadcasts)
+
+    # Verify deleted_history tombstone stored imdb_id, tvdb_id, and year for reliable Kodi deletion matching
+    conn = db.get_db_connection()
+    conn.row_factory = sqlite3.Row
+    tomb = dict(conn.execute("SELECT * FROM deleted_history ORDER BY id DESC LIMIT 1").fetchone())
+    conn.close()
+    assert tomb["tmdb_id"] == "78"
+    assert tomb["imdb_id"] == "tt0083658"
+    assert tomb["tvdb_id"] == "12345"
+    assert tomb["year"] == 1982

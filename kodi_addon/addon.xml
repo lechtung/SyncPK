@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addon id="script.syncpk"
        name="SyncPK (Plex-Kodi Local Sync)"
-       version="1.0.9"
+       version="1.1.0"
        provider-name="Lechtung">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
@@ -23,8 +23,11 @@
     </assets>
     <language>es</language>
     <news>
-      v1.0.9 (09-11-26)
-      - initial version
+      v1.1.0
+      - Support manual "Mark as Watched" in Kodi UI with single-worker queue
+      - Pause and resume sync automatically during Kodi video library scans
+      - Strict JSON-RPC error checks and resilient offline webhook queue
+      - Full external ID matching on deletions and safe datetime handling
     </news>
   </extension>
 </addon>

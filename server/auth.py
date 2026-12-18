@@ -45,7 +45,7 @@ def is_valid_session(cookie_val: Optional[str]) -> bool:
 
 
 _login_failures = {}  # ip -> list of float timestamps
-_basic_failures = []  # list of float timestamps
+_basic_failures = {}  # ip -> list of float timestamps
 
 
 def get_client_ip(request: Request) -> str:
@@ -70,19 +70,27 @@ def request_is_https(request: Request) -> bool:
 def _check_login_rate_limit(client_ip: str):
     now = time.time()
     recent = [t for t in _login_failures.get(client_ip, []) if now - t < 300]
-    _login_failures[client_ip] = recent
+    if recent:
+        _login_failures[client_ip] = recent
+    else:
+        _login_failures.pop(client_ip, None)
     if len(recent) >= 5:
         raise HTTPException(status_code=429, detail="Demasiados intentos fallidos. Por favor, espere 5 minutos.")
 
 
-def _check_basic_rate_limit():
+def _check_basic_rate_limit(client_ip: str):
     now = time.time()
-    _basic_failures[:] = [t for t in _basic_failures if now - t < 300]
-    if len(_basic_failures) >= 20:
+    recent = [t for t in _basic_failures.get(client_ip, []) if now - t < 300]
+    if recent:
+        _basic_failures[client_ip] = recent
+    else:
+        _basic_failures.pop(client_ip, None)
+    if len(recent) >= 20:
         raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 5 minutes.")
 
 
 def verify_api_key(
+    request: Request = None,
     authorization: str = Header(None),
     syncpk_session: str = Cookie(None),
 ):
@@ -103,10 +111,12 @@ def verify_api_key(
 
     # If header authentication is provided, verify against API_HASH or WEB_HASH (scrypt / SHA-256)
     if token:
-        _check_basic_rate_limit()
+        client_ip = get_client_ip(request) if request is not None else "unknown"
+        _check_basic_rate_limit(client_ip)
         if config.API_HASH:
             token_sha = hashlib.sha256((token + config.SALT).encode()).hexdigest()
             if hmac.compare_digest(token_sha, config.API_HASH):
+                _basic_failures.pop(client_ip, None)
                 return True
         if config.WEB_SALT:
             token_hash = hashlib.scrypt(
@@ -119,10 +129,10 @@ def verify_api_key(
         else:
             token_hash = hashlib.sha256((token + config.SALT).encode()).hexdigest()
         if hmac.compare_digest(token_hash, config.WEB_HASH):
+            _basic_failures.pop(client_ip, None)
             return True
 
-    if token:
-        _basic_failures.append(time.time())
+        _basic_failures.setdefault(client_ip, []).append(time.time())
     raise HTTPException(status_code=401, detail="Missing or invalid authentication")
 
 

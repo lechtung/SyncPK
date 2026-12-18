@@ -101,11 +101,11 @@ cleanup() {
             # Rollback data only if the update progressed to running new code
             if [ "$BACKUP_OK" -eq 1 ] && [ -n "$CURRENT_BACKUP_FILE" ] && [ -f "$CURRENT_BACKUP_FILE" ] && { [ "$UPDATE_PHASE" = "starting" ] || [ "$UPDATE_PHASE" = "healthcheck" ]; }; then
                 echo "[Info] Restoring data from verified backup: $CURRENT_BACKUP_FILE"
-                RESTORE_TMP="$DATA_DIR/.restore_tmp"
+                RESTORE_TMP="$BACKUP_DIR/.restore_tmp"
                 rm -rf "$RESTORE_TMP"
-                mkdir -p "$RESTORE_TMP"
+                install -d -m 700 -o root -g root "$RESTORE_TMP"
                 if tar -xzf "$CURRENT_BACKUP_FILE" -C "$RESTORE_TMP" 2>/dev/null; then
-                    find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name 'cache' ! -name '.restore_tmp' -exec rm -rf {} +
+                    find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name 'cache' -exec rm -rf {} +
                     if ! cp -a "$RESTORE_TMP/." "$DATA_DIR/"; then
                         echo "[CRITICAL] Data restoration copy failed. Do NOT start service to avoid empty database. Backup preserved at $CURRENT_BACKUP_FILE"
                         rm -rf "$RESTORE_TMP"
@@ -143,6 +143,11 @@ trap cleanup EXIT
 
 # Check if we are running the newly downloaded script
 if [ "${1:-}" != "--exec-new" ]; then
+    FORCE_UPDATE=0
+    if [ "${1:-}" = "--force" ]; then
+        FORCE_UPDATE=1
+    fi
+
     TMP_DIR=$(mktemp -d)
     echo "[Info] Fetching latest version from GitHub..."
     curl -fsSL --max-time 30 "$API_URL" > "$TMP_DIR/api_resp.json" || { echo "[Error] Could not fetch release info"; exit 1; }
@@ -154,11 +159,30 @@ if [ "${1:-}" != "--exec-new" ]; then
         SYS_PYTHON=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || echo "python3")
     fi
     TAR_URL=$("$SYS_PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get("tarball_url", ""))' < "$TMP_DIR/api_resp.json")
-    RELEASE_TAG=$("$SYS_PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get("tag_name", "unknown"))' < "$TMP_DIR/api_resp.json")
+    RELEASE_TAG=$("$SYS_PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get("tag_name", ""))' < "$TMP_DIR/api_resp.json")
+    HAS_CHECKSUMS=$("$SYS_PYTHON" -c 'import json,sys; assets=json.load(sys.stdin).get("assets",[]); print("1" if any(a.get("name")=="checksums.sha256" for a in assets) else "0")' < "$TMP_DIR/api_resp.json")
 
-    if [ -z "$TAR_URL" ]; then
-        echo "[Error] Download URL is empty."
+    if [ -z "$TAR_URL" ] || ! [[ "$RELEASE_TAG" =~ ^[vV]?[0-9]+(\.[0-9]+){1,3}$ ]]; then
+        echo "[Error] Invalid release metadata (tag='$RELEASE_TAG', url empty or malformed)."
         exit 1
+    fi
+
+    REMOTE_VER="${RELEASE_TAG#[vV]}"
+    LOCAL_VER=$(cat "$CODE_DIR/.ver" 2>/dev/null | tr -d ' \n\r' | sed 's/^[vV]//') || LOCAL_VER="0.0.0"
+
+    if [ "$FORCE_UPDATE" -eq 0 ]; then
+        if [ "$HAS_CHECKSUMS" != "1" ]; then
+            echo "[Error] Release $RELEASE_TAG is missing checksums.sha256 asset (CI still running or failed). Aborting (use --force to override)."
+            exit 1
+        fi
+        if [ "$REMOTE_VER" = "$LOCAL_VER" ]; then
+            echo "[Info] SyncPK is already at version $LOCAL_VER. Use --force to reinstall."
+            exit 0
+        fi
+        if [ "$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | tail -n1)" != "$REMOTE_VER" ]; then
+            echo "[Error] Refusing to downgrade from $LOCAL_VER to $REMOTE_VER. Use --force to override."
+            exit 1
+        fi
     fi
 
     echo "[Info] Found release: $RELEASE_TAG"
@@ -212,9 +236,8 @@ find "$CODE_DIR" -mindepth 1 -maxdepth 1 ! -name 'venv' ! -name '.ver' ! -name '
 echo "[Info] Applying new code..."
 cp -a "$TMP_DIR/src/server/." "$CODE_DIR/"
 if [ -f "$CODE_DIR/.env.example" ]; then
-    cp -f "$CODE_DIR/.env.example" "$DATA_DIR/.env.example"
-    chown syncpk:syncpk "$DATA_DIR/.env.example" 2>/dev/null || true
-    chmod 644 "$DATA_DIR/.env.example"
+    rm -f "$DATA_DIR/.env.example"
+    install -m 644 -o syncpk -g syncpk "$CODE_DIR/.env.example" "$DATA_DIR/.env.example"
 fi
 cp -a "$TMP_DIR/src/update.sh" "$CODE_DIR/update.sh.tmp"
 mv "$CODE_DIR/update.sh.tmp" "$CODE_DIR/update.sh"

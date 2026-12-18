@@ -53,12 +53,13 @@ class TestApiKeyRequest(BaseModel):
 @router.post("/api/setup/test-plex")
 async def test_plex(
     req: TestPlexRequest,
+    request: Request,
     authorization: Optional[str] = Header(None),
     syncpk_session: Optional[str] = Cookie(None),
 ):
     if os.path.exists(config.ENV_PATH):
         try:
-            auth.verify_api_key(authorization=authorization, syncpk_session=syncpk_session)
+            auth.verify_api_key(request=request, authorization=authorization, syncpk_session=syncpk_session)
         except Exception:
             raise HTTPException(status_code=403, detail="Not authorized")
     try:
@@ -81,21 +82,28 @@ async def test_plex(
 @router.post("/api/setup/test-tmdb")
 async def test_tmdb(
     req: TestTmdbRequest,
+    request: Request,
     authorization: Optional[str] = Header(None),
     syncpk_session: Optional[str] = Cookie(None),
 ):
-    if os.path.exists(config.ENV_PATH):
+    is_configured = os.path.exists(config.ENV_PATH)
+    if is_configured:
         try:
-            auth.verify_api_key(authorization=authorization, syncpk_session=syncpk_session)
+            auth.verify_api_key(request=request, authorization=authorization, syncpk_session=syncpk_session)
         except Exception:
             raise HTTPException(status_code=403, detail="Not authorized")
+    key = (req.api_key or "").strip()
+    if is_configured and config.is_masked_secret(key):
+        key = config.TMDB_API_KEY
+    if not key:
+        return {"success": False, "error": "API Key is required"}
     try:
         url = "https://api.themoviedb.org/3/authentication"
         headers = {"accept": "application/json"}
-        if len(req.api_key) > 40:
-            headers["Authorization"] = f"Bearer {req.api_key}"
+        if len(key) > 40:
+            headers["Authorization"] = f"Bearer {key}"
         else:
-            url += f"?api_key={req.api_key}"
+            url += f"?api_key={key}"
 
         async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
             res = await client.get(url, headers=headers)
@@ -109,15 +117,19 @@ async def test_tmdb(
 @router.post("/api/setup/test-omdb")
 async def test_omdb(
     req: TestApiKeyRequest,
+    request: Request,
     authorization: Optional[str] = Header(None),
     syncpk_session: Optional[str] = Cookie(None),
 ):
-    if os.path.exists(config.ENV_PATH):
+    is_configured = os.path.exists(config.ENV_PATH)
+    if is_configured:
         try:
-            auth.verify_api_key(authorization=authorization, syncpk_session=syncpk_session)
+            auth.verify_api_key(request=request, authorization=authorization, syncpk_session=syncpk_session)
         except Exception:
             raise HTTPException(status_code=403, detail="Not authorized")
     key = (req.api_key or "").strip()
+    if is_configured and config.is_masked_secret(key):
+        key = config.OMDB_API_KEY
     if not key:
         return {"success": False, "error": "API Key is required"}
     try:
@@ -138,15 +150,19 @@ async def test_omdb(
 @router.post("/api/setup/test-mdblist")
 async def test_mdblist(
     req: TestApiKeyRequest,
+    request: Request,
     authorization: Optional[str] = Header(None),
     syncpk_session: Optional[str] = Cookie(None),
 ):
-    if os.path.exists(config.ENV_PATH):
+    is_configured = os.path.exists(config.ENV_PATH)
+    if is_configured:
         try:
-            auth.verify_api_key(authorization=authorization, syncpk_session=syncpk_session)
+            auth.verify_api_key(request=request, authorization=authorization, syncpk_session=syncpk_session)
         except Exception:
             raise HTTPException(status_code=403, detail="Not authorized")
     key = (req.api_key or "").strip()
+    if is_configured and config.is_masked_secret(key):
+        key = config.MDBLIST_API_KEY
     if not key:
         return {"success": False, "error": "API Key is required"}
     try:

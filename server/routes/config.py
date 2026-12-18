@@ -156,17 +156,12 @@ def get_ui_config():
 
 @router.get("/api/config", dependencies=[Depends(auth.verify_api_key)])
 def get_config():
-    def _mask(value: str) -> str:
-        if not value or len(value) < 8:
-            return "" if not value else "***"
-        return value[:6] + "..." + value[-4:]
-
     return {
         "plex_url": config.PLEX_URL,
-        "plex_token": _mask(config.PLEX_TOKEN),
-        "tmdb_api_key": _mask(config.TMDB_API_KEY),
-        "omdb_api_key": _mask(config.OMDB_API_KEY),
-        "mdblist_api_key": _mask(config.MDBLIST_API_KEY),
+        "plex_token": config.mask_secret(config.PLEX_TOKEN),
+        "tmdb_api_key": config.mask_secret(config.TMDB_API_KEY),
+        "omdb_api_key": config.mask_secret(config.OMDB_API_KEY),
+        "mdblist_api_key": config.mask_secret(config.MDBLIST_API_KEY),
         "sync_language": os.getenv("SYNC_LANGUAGE", "es"),
         "dashboard_language": os.getenv("DASHBOARD_LANGUAGE", "auto"),
         "plex_client_id": config.PLEX_CLIENT_ID,
@@ -224,7 +219,7 @@ def _check_plex_pass_sync(plex_token: str, plex_client_id: str) -> Optional[bool
 
 
 @router.post("/api/config", dependencies=[Depends(auth.verify_api_key)])
-async def save_config(payload: ConfigPayload):
+async def save_config(payload: ConfigPayload, request: Request):
     try:
         env_path = config.ENV_PATH
         env_vars = {}
@@ -237,21 +232,18 @@ async def save_config(payload: ConfigPayload):
                         k, v = line.split("=", 1)
                         env_vars[k.strip()] = v.strip().strip('"').strip("'")
 
-        def _is_masked(v: str) -> bool:
-            return bool(v) and "..." in v and v.endswith(v[-4:]) and len(v) < 20
-
         old_plex_token = env_vars.get("PLEX_TOKEN")
         if not re.match(r"^https?://", (payload.plex_url or "").strip()):
             return {"status": "error", "message": "Plex URL must start with http:// or https://"}
 
         env_vars["PLEX_URL"] = payload.plex_url
-        if not _is_masked(payload.plex_token):
+        if not config.is_masked_secret(payload.plex_token):
             env_vars["PLEX_TOKEN"] = payload.plex_token
-        if not _is_masked(payload.tmdb_api_key):
+        if not config.is_masked_secret(payload.tmdb_api_key):
             env_vars["TMDB_API_KEY"] = payload.tmdb_api_key
-        if not _is_masked(payload.omdb_api_key):
+        if not config.is_masked_secret(payload.omdb_api_key):
             env_vars["OMDB_API_KEY"] = payload.omdb_api_key or ""
-        if not _is_masked(payload.mdblist_api_key):
+        if not config.is_masked_secret(payload.mdblist_api_key):
             env_vars["MDBLIST_API_KEY"] = payload.mdblist_api_key or ""
         env_vars["SYNC_LANGUAGE"] = payload.sync_language
         env_vars["DASHBOARD_LANGUAGE"] = payload.dashboard_language
@@ -265,7 +257,7 @@ async def save_config(payload: ConfigPayload):
         if (
             payload.plex_token
             and payload.plex_client_id
-            and not _is_masked(payload.plex_token)
+            and not config.is_masked_secret(payload.plex_token)
             and payload.plex_token != old_plex_token
         ):
             checked = await run_in_threadpool(_check_plex_pass_sync, payload.plex_token, payload.plex_client_id)
@@ -417,9 +409,22 @@ async def save_config(payload: ConfigPayload):
                     config.rescan_status = {"running": False, "done": True}
 
             asyncio.create_task(_rescan_task())
-            return {"status": "success", "has_plex_pass": has_plex_pass, "rescan_started": True}
+            result_body = {"status": "success", "has_plex_pass": has_plex_pass, "rescan_started": True}
+        else:
+            result_body = {"status": "success", "has_plex_pass": has_plex_pass}
 
-        return {"status": "success", "has_plex_pass": has_plex_pass}
+        if payload.master_password:
+            res = JSONResponse(content=result_body)
+            res.set_cookie(
+                key="syncpk_session",
+                value=auth.make_session_cookie(),
+                httponly=True,
+                samesite="lax",
+                secure=auth.request_is_https(request),
+                max_age=86400 * 30,
+            )
+            return res
+        return result_body
     except Exception as e:
         print(f"Save config failed: {e}")
         return {"status": "error", "message": "Server error while saving configuration."}

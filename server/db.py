@@ -3,7 +3,7 @@ import sqlite3
 
 import config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def get_db_connection():
@@ -34,6 +34,18 @@ def _run_migrations(cursor):
         ):
             _ensure_column(cursor, "watch_history", col_name, col_def)
         cursor.execute("PRAGMA user_version = 1")
+
+    if current_version < 2:
+        for col_name, col_def in (
+            ("imdb_id", "TEXT"),
+            ("tvdb_id", "TEXT"),
+            ("show_imdb_id", "TEXT"),
+            ("show_tvdb_id", "TEXT"),
+            ("year", "INTEGER DEFAULT NULL"),
+            ("show_year", "INTEGER DEFAULT NULL"),
+        ):
+            _ensure_column(cursor, "deleted_history", col_name, col_def)
+        cursor.execute("PRAGMA user_version = 2")
 
 
 def init_db():
@@ -82,6 +94,12 @@ def init_db():
             episode INTEGER,
             tmdb_id TEXT,
             show_tmdb_id TEXT,
+            imdb_id TEXT,
+            tvdb_id TEXT,
+            show_imdb_id TEXT,
+            show_tvdb_id TEXT,
+            year INTEGER DEFAULT NULL,
+            show_year INTEGER DEFAULT NULL,
             deleted_at TEXT
         )
     """)

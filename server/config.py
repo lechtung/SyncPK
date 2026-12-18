@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -69,11 +70,13 @@ class ConnectionManager:
             self.active_connections.remove(websocket)
 
     async def broadcast(self, message: str):
-        for connection in self.active_connections:
+        if not self.active_connections:
+            return
+        for connection in list(self.active_connections):
             try:
-                await connection.send_text(message)
+                await asyncio.wait_for(connection.send_text(message), timeout=2.0)
             except Exception:
-                pass
+                self.disconnect(connection)
 
 
 manager = ConnectionManager()
@@ -224,6 +227,21 @@ def reload_settings():
     plex_headers = {"Accept": "application/json", "X-Plex-Token": PLEX_TOKEN}
     TRUST_PROXY = os.getenv("TRUST_PROXY", "false").lower() == "true"
     _my_plex_account_id = None  # Force re-detection if Plex URL/Token changed
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) < 8:
+        return "***"
+    return value[:6] + "..." + value[-4:]
+
+
+def is_masked_secret(value: str) -> bool:
+    if not value:
+        return False
+    val = str(value).strip()
+    return val == "***" or bool(re.match(r"^.{6}\.\.\..{4}$", val))
 
 
 def get_app_version() -> str:

@@ -226,25 +226,23 @@ ON tmdb_meta (tmdb_id, season_number, episode_number);
 
 ---
 
-## 4. Política de Caché de Imágenes
+## 4. Política de Caché de Imágenes (Implementación Final)
 
-* **Pósteres y Fanarts:** Se siguen almacenando localmente en el disco del servidor (`data/cache/posters` y `data/cache/fanarts`) como hace SyncPK ahora mismo.
-* **Miniaturas de Episodios (Stills 16:9):** Se descargan y cachean en el servidor (`data/cache/stills`) para que la experiencia sea 100% offline y rápida.
-* **Fotos del Reparto (Actores):** En esta primera versión, las fotos de los actores se cargan **directamente desde el CDN de TMDB** (`https://image.tmdb.org/t/p/w185/...`).
-  * *Razón:* Ocupan 0 bytes en el disco duro de tu servidor, no penalizan la base de datos y el navegador las almacena en su propia caché local.
+* **Pósteres y Fanarts:** Se almacenan localmente en el disco del servidor dentro de `DATA_DIR/cache/posters` y `DATA_DIR/cache/fanarts` (en LXC `/var/lib/syncpk/cache/...`).
+* **Miniaturas de Episodios (Stills 16:9) y Fotos del Reparto:** Se cargan **directamente desde el CDN de TMDB** (`https://image.tmdb.org/t/p/...`) sin crear ninguna carpeta `data/cache/stills` en disco (la caché local de *stills* se descartó junto con la tabla `tmdb_meta` en la Sección 3).
+  * *Razón:* Ocupan 0 bytes en disco, no penalizan SQLite y el navegador las cachea localmente.
 
 ---
 
-## 5. Endpoints Backend en FastAPI
+## 5. Endpoints Backend en FastAPI (Implementación Final)
 
-1. `GET /api/media/details`
-   * Parámetros: `media_type` ('movie'|'tv'|'episode'), `tmdb_id`, `season` (opcional), `episode` (opcional).
-   * Devuelve de inmediato el JSON de `tmdb_meta` + datos de visionado de `watch_history`.
-   * Si está caducado según el umbral (24h en series activas, 90 días en finalizadas/películas), lanza tarea en segundo plano para refrescar volátiles.
-2. `POST /api/media/refresh_details`
-   * Refresco forzado bajo demanda cuando el usuario pulsa `Refrescar metadatos ↻` dentro de la ficha.
-3. `POST /api/config/test_ratings_key`
-   * Endpoint de verificación para probar la clave de OMDb o MDBList desde los Ajustes o el Wizard.
+> *(Nota: los endpoints `GET /api/media/details`, `POST /api/media/refresh_details` y `POST /api/config/test_ratings_key` del borrador inicial de caché en SQLite fueron sustituidos por los siguientes endpoints en directo con caché en memoria RAM TTL 15/30 min):*
+
+1. `GET /api/media/details_live` — Ficha completa de película o serie en directo (`include_ratings=false` para apertura instantánea).
+2. `GET /api/media/episode_details` — Ficha completa de episodio (paraleliza episodio + serie).
+3. `GET /api/media/season_details` y `GET /api/media/show_seasons` — Navegación de temporadas y episodios.
+4. `GET /api/media/ratings` — Carga progresiva en segundo plano de puntuaciones externas (OMDb / MDBList).
+5. `POST /api/setup/test-tmdb`, `POST /api/setup/test-omdb`, `POST /api/setup/test-mdblist` — Validación de claves desde el Wizard y Ajustes.
 
 ---
 

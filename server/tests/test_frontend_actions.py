@@ -756,3 +756,248 @@ def test_save_config_password_change_ui_config_version_and_logout(server_env, mo
     r_out = client.post("/api/logout")
     assert r_out.status_code == 200
     assert client.get("/api/history").status_code == 401
+
+
+def test_fix_match_recalculates_plex_guid_preserves_kodi_id_and_updates_created_at(server_env, monkeypatch):
+    """Fix Match updates plex_guid via fresh Plex map, preserves kodi_id on same media_type, stores imdb_id, and refreshes created_at."""
+    db = server_env["db"]
+    md = server_env["metadata"]
+    px = server_env["plex"]
+    client = server_env["client"]
+    headers = server_env["auth_headers"]
+
+    conn = db.get_db_connection()
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO watch_history
+           (origin, media_type, title, tmdb_id, imdb_id, plex_guid, kodi_id, watched_at, created_at)
+           VALUES ('plex', 'movie', 'Wrong 2010', '99999', 'tt9999999', 'plex://movie/OLD_WRONG', '55',
+                   '2024-05-01T20:00:00Z', '2023-01-01T00:00:00Z')"""
+    )
+    row_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+    async def _fake_dl_async(http_client, media_type, tmdb_id, show_tmdb_id, season, episode, title, show_title):
+        if media_type == "movie":
+            return {"title": "Let the Right One In", "poster_path": "p_right.jpg", "fanart_path": "f_right.jpg"}
+        return {"title": "Pilot", "show_title": "Right Show", "poster_path": "p_s.jpg", "fanart_path": "f_s.jpg"}
+
+    async def _fake_fetch_json(http_client, url, headers=None):
+        if "/movie/13310" in url:
+            return {
+                "title": "Let the Right One In",
+                "release_date": "2008-10-24",
+                "external_ids": {"imdb_id": "tt1139797"},
+            }
+        return {
+            "name": "Right Show",
+            "first_air_date": "2020-01-01",
+            "external_ids": {"imdb_id": "tt2222222", "tvdb_id": 77777},
+        }
+
+    force_refresh_calls = []
+
+    def _fake_plex_map(force_refresh=False):
+        force_refresh_calls.append(force_refresh)
+        return (
+            [
+                {
+                    "title": "Let the Right One In",
+                    "year": 2008,
+                    "ratingKey": "404",
+                    "guid": "plex://movie/NEW_RIGHT_2008",
+                    "Guid": [{"id": "tmdb://13310"}, {"id": "imdb://tt1139797"}],
+                }
+            ],
+            [],
+        )
+
+    monkeypatch.setattr(md, "download_artwork_async", _fake_dl_async)
+    monkeypatch.setattr(md, "fetch_json", _fake_fetch_json)
+    monkeypatch.setattr(px, "get_plex_items_map", _fake_plex_map)
+
+    # 1. Movie -> Movie fix_match: refreshes plex_guid, preserves kodi_id, updates imdb_id & created_at
+    r1 = client.post(
+        "/api/history/fix_match",
+        headers=headers,
+        json={"id": row_id, "new_tmdb_id": 13310, "media_type": "movie"},
+    )
+    assert r1.status_code == 200 and r1.json()["updated"] == 1
+    assert force_refresh_calls == [True]
+
+    conn = db.get_db_connection()
+    conn.row_factory = sqlite3.Row
+    row = dict(conn.execute("SELECT * FROM watch_history WHERE id = ?", (row_id,)).fetchone())
+    conn.close()
+
+    assert row["tmdb_id"] == "13310"
+    assert row["imdb_id"] == "tt1139797"
+    assert row["plex_guid"] == "plex://movie/NEW_RIGHT_2008"
+    assert row["kodi_id"] == 55  # preserved because media_type stayed movie!
+    assert row["created_at"] > "2023-01-01T00:00:00Z"
+
+    # 2. Movie -> Episode fix_match: media_type changed, so old movie kodi_id must be cleared
+    r2 = client.post(
+        "/api/history/fix_match",
+        headers=headers,
+        json={"id": row_id, "new_tmdb_id": 55555, "media_type": "tv", "season": 1, "episode": 1},
+    )
+    assert r2.status_code == 200 and r2.json()["updated"] == 1
+
+    conn = db.get_db_connection()
+    conn.row_factory = sqlite3.Row
+    row2 = dict(conn.execute("SELECT * FROM watch_history WHERE id = ?", (row_id,)).fetchone())
+    conn.close()
+
+    assert row2["media_type"] == "episode"
+    assert row2["show_tmdb_id"] == "55555"
+    assert row2["show_imdb_id"] == "tt2222222"
+    assert row2["show_tvdb_id"] == "77777"
+    assert row2["kodi_id"] is None
+    assert row2["plex_guid"] is None
+
+
+def test_manual_add_checks_local_plex_first_and_verifies_cloud_ids(server_env, monkeypatch):
+    """manual_add matches local Plex by TMDB ID first; on Cloud fallback, verifies candidate IDs via metadata.provider.plex.tv."""
+    db = server_env["db"]
+    md = server_env["metadata"]
+    px = server_env["plex"]
+    rh = server_env["routes_history"]
+    client = server_env["client"]
+    headers = server_env["auth_headers"]
+
+    monkeypatch.setattr(
+        md,
+        "download_artwork_sync",
+        lambda *a, **kw: {"title": "Fight Club", "poster_path": "p.jpg", "fanart_path": "f.jpg"},
+    )
+    monkeypatch.setattr(
+        md,
+        "tmdb_get",
+        lambda url, **kw: SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "title": "Fight Club",
+                "original_title": "Fight Club",
+                "release_date": "1999-10-15",
+                "runtime": 139,
+                "external_ids": {"imdb_id": "tt0137523"},
+            },
+        ),
+    )
+
+    # Case 1: Found in local Plex -> must NOT query discover.provider.plex.tv
+    cloud_calls = []
+    monkeypatch.setattr(
+        px,
+        "get_plex_items_map",
+        lambda: (
+            [
+                {
+                    "title": "El club de la lucha",
+                    "year": 1999,
+                    "ratingKey": "77",
+                    "guid": "plex://movie/LOCAL_550",
+                    "duration": 8340000,
+                    "Guid": [{"id": "tmdb://550"}, {"id": "imdb://tt0137523"}],
+                }
+            ],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        rh.requests,
+        "get",
+        lambda url, **kw: (cloud_calls.append(url), SimpleNamespace(status_code=200, json=lambda: {"MediaContainer": {}}))[1],
+    )
+
+    r_local = client.post(
+        "/api/manual_add",
+        headers=headers,
+        json={
+            "tmdb_id": 550,
+            "media_type": "movie",
+            "title": "Fight Club",
+            "watched_at": "2024-01-10T20:00:00Z",
+            "sync_remote": False,
+        },
+    )
+    assert r_local.status_code == 200 and r_local.json()["status"] == "success"
+    assert not any("discover.provider.plex.tv" in u for u in cloud_calls)
+
+    conn = db.get_db_connection()
+    conn.row_factory = sqlite3.Row
+    row_local = dict(conn.execute("SELECT * FROM watch_history ORDER BY id DESC LIMIT 1").fetchone())
+    conn.close()
+    assert row_local["plex_guid"] == "plex://movie/LOCAL_550"
+    assert row_local["imdb_id"] == "tt0137523"
+
+    # Case 2: Not in local Plex -> Cloud returns wrong movie first (same year 1999) and right movie second
+    monkeypatch.setattr(px, "get_plex_items_map", lambda: ([], []))
+
+    def _fake_cloud_get(url, **kw):
+        if "discover.provider.plex.tv" in url:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "MediaContainer": {
+                        "SearchResults": [
+                            {
+                                "SearchResult": [
+                                    {
+                                        "Metadata": {
+                                            "title": "Wrong Movie 1999",
+                                            "year": 1999,
+                                            "ratingKey": "WRONG_KEY",
+                                            "guid": "plex://movie/WRONG_KEY",
+                                        }
+                                    },
+                                    {
+                                        "Metadata": {
+                                            "title": "Fight Club",
+                                            "year": 1999,
+                                            "ratingKey": "RIGHT_KEY",
+                                            "guid": "plex://movie/CLOUD_550",
+                                            "duration": 8340000,
+                                        }
+                                    },
+                                ]
+                            }
+                        ]
+                    }
+                },
+            )
+        if "metadata.provider.plex.tv/library/metadata/WRONG_KEY" in url:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"MediaContainer": {"Metadata": [{"Guid": [{"id": "tmdb://999999"}]}]}},
+            )
+        if "metadata.provider.plex.tv/library/metadata/RIGHT_KEY" in url:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"MediaContainer": {"Metadata": [{"Guid": [{"id": "tmdb://550"}]}]}},
+            )
+        return SimpleNamespace(status_code=200, json=lambda: {"MediaContainer": {}})
+
+    monkeypatch.setattr(rh.requests, "get", _fake_cloud_get)
+
+    r_cloud = client.post(
+        "/api/manual_add",
+        headers=headers,
+        json={
+            "tmdb_id": 550,
+            "media_type": "movie",
+            "title": "Fight Club",
+            "watched_at": "2024-02-10T20:00:00Z",
+            "sync_remote": False,
+            "force_rewatch": True,
+        },
+    )
+    assert r_cloud.status_code == 200 and r_cloud.json()["status"] == "success"
+
+    conn = db.get_db_connection()
+    conn.row_factory = sqlite3.Row
+    row_cloud = dict(conn.execute("SELECT * FROM watch_history ORDER BY id DESC LIMIT 1").fetchone())
+    conn.close()
+    assert row_cloud["plex_guid"] == "plex://movie/CLOUD_550"
